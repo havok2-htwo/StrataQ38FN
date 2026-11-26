@@ -240,7 +240,12 @@ tr:last-child td { border-bottom: 0; }
 .cache2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
 
 /* ---------- charts */
-.charts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.charts { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
+.charts > .chart-card { grid-column: span 2; }
+.charts > .chart-card.half { grid-column: span 3; }
+.rng { display: flex; gap: 4px; align-items: center; margin: 0 0 10px; flex-wrap: wrap; }
+.rng .btn[aria-pressed="true"] { background: var(--s1); color: #fff; border-color: transparent; }
+.rng .hint { margin-left: 4px; }
 .cg { grid-column: 1 / -1; font-size: 12px; color: var(--muted); margin-top: 4px; }
 .cg:first-child { margin-top: 0; }
 .chart-card { background: var(--surface-2); border-radius: 8px; padding: 12px; min-width: 0; display: flex; flex-direction: column; }
@@ -305,6 +310,7 @@ footer p { color: var(--muted); font-size: 12px; margin: 10px 0 0; max-width: 11
   .m-vram { grid-column: span 6; } .m-ram { grid-column: span 6; } .m-kv { grid-column: span 12; }
   .m-kv .kvcols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 32px; }
   .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .charts > .chart-card, .charts > .chart-card.half { grid-column: auto; }
   .charts > .chart-card:last-child { grid-column: 1 / -1; }
   .cg { display: none; }
   .settings form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -354,6 +360,7 @@ footer p { color: var(--muted); font-size: 12px; margin: 10px 0 0; max-width: 11
   .m-kv .kvcols { display: block; }
   .cache2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .charts { grid-template-columns: 1fr; }
+  .charts > .chart-card, .charts > .chart-card.half, .charts > .chart-card:last-child { grid-column: auto; }
   svg.chart { height: 140px; }
   .tot3 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 0; }
   .tot3 > div:nth-child(2) { grid-column: 1 / -1; grid-row: 2; padding: 0; border-left: 0; }
@@ -720,22 +727,32 @@ footer p { color: var(--muted); font-size: 12px; margin: 10px 0 0; max-width: 11
   <!-- ===================== P6 VERLAUF ===================== -->
   <section class="panel" id="verlauf">
     <details class="det" id="detVerlauf" open>
-      <summary>Verlauf (10 min)</summary>
+      <summary><span>Verlauf (<span id="rngSum">10 min</span>)</span></summary>
       <div class="card" style="margin-top:8px">
+        <div class="rng" role="group" aria-label="Zeitraum">
+          <button type="button" class="btn" data-rng="10m" aria-pressed="true">10 min</button>
+          <button type="button" class="btn" data-rng="1h" aria-pressed="false">1 h</button>
+          <button type="button" class="btn" data-rng="6h" aria-pressed="false">6 h</button>
+          <span class="hint" id="rngHint">1 Punkt je Sekunde</span>
+        </div>
         <div class="charts">
-          <div class="cg">Durchsatz &amp; Strom</div>
-          <div class="chart-card"><div class="chh"><h3 id="c_decode_t">Decode tok/s</h3><span class="now" id="c_decode_now"></span></div>
-            <div class="chint">mit --batch: Σ aller Slots (= Durchsatz jetzt oben), sonst laufender Request</div><svg class="chart" id="c_decode"></svg></div>
+          <div class="cg">Durchsatz (alle Slots zusammen)</div>
+          <div class="chart-card"><div class="chh"><h3>Decode tok/s</h3><span class="now" id="c_decode_now"></span></div>
+            <div class="chint">erzeugte Tokens je Sekunde, aus den Zählern der Slots</div><svg class="chart" id="c_decode"></svg></div>
+          <div class="chart-card"><div class="chh"><h3>Prefill tok/s</h3><span class="now" id="c_prefill_now"></span></div>
+            <div class="chint">neu gelesene Prompt-Tokens je Sekunde (Cache-Treffer zählen nicht); kurze Reads geschätzt, mit Request-Ende exakt</div><svg class="chart" id="c_prefill"></svg></div>
+          <div class="chart-card"><div class="chh"><h3>Batch-Slots belegt</h3><span class="now" id="c_slots_now"></span></div><div class="lg" id="lg_slots"></div><svg class="chart" id="c_slots"></svg></div>
+          <div class="cg">Strom, CPU &amp; RAM</div>
           <div class="chart-card"><div class="chh"><h3>Leistung W</h3></div><div class="lg" id="lg_power"></div><svg class="chart" id="c_power"></svg></div>
           <div class="chart-card"><div class="chh"><h3>CPU %</h3><span class="now" id="c_cpu_now"></span></div><svg class="chart" id="c_cpu"></svg></div>
+          <div class="chart-card"><div class="chh"><h3 id="c_commit_t">Commit belegt GB</h3><span class="now" id="c_commit_now"></span></div><svg class="chart" id="c_commit"></svg></div>
           <div class="cg">GPUs</div>
           <div class="chart-card"><div class="chh"><h3>GPU-Last %</h3><span class="now" id="c_util_now"></span></div><div class="lg" id="lg_util"></div><svg class="chart" id="c_util"></svg></div>
           <div class="chart-card"><div class="chh"><h3>GPU-Temperatur °C</h3><span class="now" id="c_temp_now"></span></div><div class="lg" id="lg_temp"></div><svg class="chart" id="c_temp"></svg></div>
           <div class="chart-card"><div class="chh"><h3>PCIe je GPU MB/s (zur + von GPU)</h3><span class="now" id="c_pcie_now"></span></div><div class="lg" id="lg_pcie"></div><svg class="chart" id="c_pcie"></svg></div>
-          <div class="cg">Datenträger &amp; RAM</div>
-          <div class="chart-card"><div class="chh"><h3>SSD lesen MB/s</h3></div><div class="lg" id="lg_read"></div><svg class="chart" id="c_read"></svg></div>
-          <div class="chart-card"><div class="chh"><h3>SSD schreiben MB/s</h3></div><div class="lg" id="lg_write"></div><svg class="chart" id="c_write"></svg></div>
-          <div class="chart-card"><div class="chh"><h3 id="c_commit_t">Commit belegt GB</h3><span class="now" id="c_commit_now"></span></div><svg class="chart" id="c_commit"></svg></div>
+          <div class="cg">Datenträger</div>
+          <div class="chart-card half"><div class="chh"><h3>SSD lesen MB/s</h3></div><div class="lg" id="lg_read"></div><svg class="chart" id="c_read"></svg></div>
+          <div class="chart-card half"><div class="chh"><h3>SSD schreiben MB/s</h3></div><div class="lg" id="lg_write"></div><svg class="chart" id="c_write"></svg></div>
         </div>
       </div>
     </details>
@@ -945,9 +962,50 @@ const setBadge = html => { $('state').innerHTML = html; for (const el of documen
 const setModel = txt => { $('model').textContent = txt; for (const el of document.querySelectorAll('.js-model')) el.textContent = txt; };
 
 // ---- history
-const H = {}; const MAX = 600;
-function pushHist(point) { for (const [k, arr] of Object.entries(point)) { H[k] = H[k] || []; for (const v of arr) { H[k].push(v); if (H[k].length > MAX) H[k].shift(); } } }
+// 10 min: the 1-s points of the stream (H); 1 h / 6 h: the dashboard's 10-s means (HC, fetched every 10 s)
+const H = {}; const MAX = 600; let HC = {};
+const RANGES = {'10m': {n: 600, label: '-10 min', sum: '10 min', hint: '1 Punkt je Sekunde'},
+                '1h': {n: 360, label: '-1 h', sum: '1 h', hint: 'Mittel je 10 s'},
+                '6h': {n: 2160, label: '-6 h', sum: '6 h', hint: 'Mittel je 10 s'}};
+let rng = '10m';
+try { if (RANGES[localStorage.getItem('rng')]) rng = localStorage.getItem('rng'); } catch (e) {}
+let V = {d: H, n: MAX, label: RANGES['10m'].label};   // the data the charts draw
+function pushHist(point) {
+  // (only ticks newer than the last one held; every column of a point ends at its newest tick)
+  const pt = point.t || [], last = (H.t || []).length ? H.t[H.t.length - 1] : -Infinity;
+  const skip = pt.filter(t => t <= last).length;
+  for (const [k, arr] of Object.entries(point)) { H[k] = H[k] || [];
+    const from = Math.max(0, arr.length - (pt.length - skip));
+    for (const v of arr.slice(from)) { H[k].push(v); if (H[k].length > MAX) H[k].shift(); } } }
+// the throughput the finished requests settled later (decode tail, prefill): replaces the same ticks by time
+function mergeSettled(st) {
+  if (!st || !st.t || !H.t) return;
+  const at = new Map(); st.t.forEach((t, i) => at.set(t, i));
+  const off = k => H.t.length - (H[k] || []).length;
+  H.t.forEach((t, i) => { const j = at.get(t); if (j === undefined) return;
+    for (const k of ['decode', 'prefill']) if (st[k] && H[k] && i - off(k) >= 0) H[k][i - off(k)] = st[k][j]; });
+}
+async function loadCoarse() {
+  if (rng === '10m') return;
+  try { HC = await (await fetch('api/history?res=10')).json(); } catch (e) { return; }
+  setView(); drawAll();
+}
+function setView() {
+  const r = RANGES[rng];
+  if (rng === '10m') { V = {d: H, n: MAX, label: r.label}; return; }
+  const d = {}; for (const [k, a] of Object.entries(HC)) d[k] = a.slice(-r.n);
+  V = {d, n: r.n, label: r.label};
+}
+function setRange(r) {
+  rng = r; try { localStorage.setItem('rng', r); } catch (e) {}
+  for (const b of document.querySelectorAll('[data-rng]')) b.setAttribute('aria-pressed', String(b.dataset.rng === r));
+  $('rngSum').textContent = RANGES[r].sum; $('rngHint').textContent = RANGES[r].hint;
+  setView(); drawAll(); loadCoarse();
+}
+for (const b of document.querySelectorAll('[data-rng]')) b.onclick = () => setRange(b.dataset.rng);
+setInterval(loadCoarse, 10000);
 const lastH = k => { const a = H[k] || []; return a.length ? a[a.length - 1] : null; };
+const meanH = (k, n) => { const a = (H[k] || []).slice(-n).filter(v => v != null); return a.length ? a.reduce((x, y) => x + y, 0) / a.length : null; };
 
 // ---- line chart (SVG, one axis, crosshair tooltip)
 const tip = $('tip');
@@ -955,30 +1013,33 @@ function lineChart(svgId, series, opts = {}) {
   const svg = $(svgId); if (!svg) return;
   const W = svg.clientWidth, Hh = svg.clientHeight || 150, L = 38, R = 8, T = 8, B = 18;
   if (!W) return;
-  const t = H.t || []; const n = t.length;
+  const D = V.d, N = V.n;
+  const t = D.t || []; const n = t.length;
   let max = opts.max || 0;
-  for (const s of series) for (const v of (H[s.key] || [])) if (v != null && v > max) max = v;
+  for (const s of series) for (const v of (D[s.key] || [])) if (v != null && v > max) max = v;
   max = niceMax(max || 1);
-  const x = i => L + (n <= 1 ? 0 : i * (W - L - R) / (MAX - 1)) + (MAX - n) * (W - L - R) / (MAX - 1);
+  const x = i => L + (N - n + i) * (W - L - R) / (N - 1);
   const y = v => T + (Hh - T - B) * (1 - (v || 0) / max);
   let out = '';
   for (let k = 0; k <= 2; k++) { const v = max * k / 2, yy = y(v);
     out += `<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="${k ? css('--grid') : css('--axis')}" stroke-width="1"/>`;
     out += `<text x="${L - 6}" y="${yy + 3}" text-anchor="end">${fmt(v, max < 10 ? 1 : 0)}</text>`; }
-  out += `<text x="${L}" y="${Hh - 4}">-10 min</text><text x="${W - R}" y="${Hh - 4}" text-anchor="end">jetzt</text>`;
-  for (const s of series) { const vals = H[s.key] || []; if (!vals.length) continue;
-    let d = ''; vals.forEach((v, i) => { d += (i ? 'L' : 'M') + x(i).toFixed(1) + ',' + y(v).toFixed(1); });
-    if (series.length === 1) out += `<path d="${d}L${x(vals.length - 1)},${y(0)}L${x(0)},${y(0)}Z" fill="${css(s.color)}" opacity="0.12"/>`;
-    out += `<path d="${d}" fill="none" stroke="${css(s.color)}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"${s.dash ? ' stroke-dasharray="4 3"' : ''}/>`;
-    const lv = vals[vals.length - 1]; out += `<circle cx="${x(vals.length - 1)}" cy="${y(lv)}" r="3" fill="${css(s.color)}" stroke="${css('--surface-2')}" stroke-width="2"/>`; }
+  out += `<text x="${L}" y="${Hh - 4}">${V.label}</text><text x="${W - R}" y="${Hh - 4}" text-anchor="end">jetzt</text>`;
+  for (const s of series) { const vals = D[s.key] || []; if (!vals.length) continue;
+    const o = n - vals.length;      // (a series that started later: its points are the newest ticks)
+    let d = ''; vals.forEach((v, i) => { d += (i ? 'L' : 'M') + x(o + i).toFixed(1) + ',' + y(v).toFixed(1); });
+    if (series.length === 1) out += `<path d="${d}L${x(o + vals.length - 1)},${y(0)}L${x(o)},${y(0)}Z" fill="${css(s.color)}" opacity="0.12"/>`;
+    out += `<path d="${d}" fill="none" stroke="${css(s.color)}" stroke-width="${s.faint ? 1 : 2}"${s.faint ? ' opacity="0.4"' : ''} stroke-linejoin="round" stroke-linecap="round"${s.dash ? ' stroke-dasharray="4 3"' : ''}/>`;
+    const lv = vals[vals.length - 1]; out += `<circle cx="${x(o + vals.length - 1)}" cy="${y(lv)}" r="3" fill="${css(s.color)}" stroke="${css('--surface-2')}" stroke-width="2"/>`; }
   out += `<line id="${svgId}_x" x1="0" x2="0" y1="${T}" y2="${Hh - B}" stroke="${css('--muted')}" stroke-width="1" visibility="hidden"/>`;
   out += `<rect x="${L}" y="0" width="${Math.max(0, W - L - R)}" height="${Hh}" fill="transparent"/>`;
   svg.innerHTML = out;
   svg.onmousemove = e => { const r = svg.getBoundingClientRect(); const px = e.clientX - r.left;
-    const i = Math.round((px - x(0)) / ((W - L - R) / (MAX - 1))); if (i < 0 || i >= n) { tip.style.display = 'none'; return; }
+    const i = Math.round((px - x(0)) / ((W - L - R) / (N - 1))); if (i < 0 || i >= n) { tip.style.display = 'none'; return; }
     const cx = svg.querySelector(`#${svgId}_x`); cx.setAttribute('x1', x(i)); cx.setAttribute('x2', x(i)); cx.setAttribute('visibility', 'visible');
     let h = `<div style="color:var(--muted)">${tm(t[i])}</div>`;
-    for (const s of series) h += `<div><span class="dot" style="background:${css(s.color)}"></span> ${s.name ? esc(s.name) + ': ' : ''}<b>${fmt((H[s.key] || [])[i], opts.digits || 0)}</b> ${opts.unit || ''}</div>`;
+    for (const s of series) { const a = D[s.key] || [];
+      h += `<div><span class="dot" style="background:${css(s.color)}"></span> ${s.name ? esc(s.name) + ': ' : ''}<b>${fmt(a[i - (n - a.length)], opts.digits || 0)}</b> ${opts.unit || ''}</div>`; }
     tip.innerHTML = h; tip.style.display = 'block';
     const tw = tip.offsetWidth; let lx = e.clientX + 14; if (lx + tw > innerWidth - 8) lx = e.clientX - tw - 14;
     tip.style.left = Math.max(8, lx) + 'px'; tip.style.top = (e.clientY + 10) + 'px'; };
@@ -992,12 +1053,24 @@ const lgItem = (color, name, val, dash) => `<span><i class="${dash ? 'dash' : ''
 function drawAll() {
   if (!$('detVerlauf').open) return;
   // derived series
-  H.commit_gb = (H.commit_used || []).map(v => v == null ? null : v / 1e9);
+  const derive = D => { D.commit_gb = (D.commit_used || []).map(v => v == null ? null : v / 1e9);
+    for (let i = 0; i < gpuCount; i++) D[`gpu${i}_pcie`] = (D[`gpu${i}_rx`] || []).map((v, k) => v == null ? null : v + ((D[`gpu${i}_tx`] || [])[k] || 0)); };
+  derive(H); if (V.d !== H) derive(V.d);
   const gi = [...Array(gpuCount).keys()];
-  for (const i of gi) H[`gpu${i}_pcie`] = (H[`gpu${i}_rx`] || []).map((v, k) => v == null ? null : v + ((H[`gpu${i}_tx`] || [])[k] || 0));
   const multi = gpuCount > 1;
-  lineChart('c_decode', [{key: 'decode', color: '--s1'}], {unit: 'tok/s', digits: 1});
-  $('c_decode_now').textContent = `jetzt ${fmt(lastH('decode'), 1)} tok/s`;
+  // 1-s view: the engine hands tokens out in windows, so each second alone jumps; the 10-s mean on top
+  const avg10 = a => a.map((v, i) => { const w = a.slice(Math.max(0, i - 9), i + 1).filter(x => x != null); return w.length ? w.reduce((x, y) => x + y, 0) / w.length : null; });
+  for (const k of ['decode', 'prefill']) V.d[k + '_10s'] = V.d === H ? avg10(H[k] || []) : V.d[k];
+  const fine = V.d === H;
+  lineChart('c_decode', fine ? [{key: 'decode', color: '--s1', name: 'je Sekunde', faint: true}, {key: 'decode_10s', color: '--s1', name: 'Ø 10 s'}]
+    : [{key: 'decode', color: '--s1', name: 'Ø 10 s'}], {unit: 'tok/s', digits: 1});
+  $('c_decode_now').textContent = `Ø 1 min ${fmt(meanH('decode', 60))} tok/s`;
+  lineChart('c_prefill', fine ? [{key: 'prefill', color: '--s4', name: 'je Sekunde', faint: true}, {key: 'prefill_10s', color: '--s4', name: 'Ø 10 s'}]
+    : [{key: 'prefill', color: '--s4', name: 'Ø 10 s'}], {unit: 'tok/s'});
+  $('c_prefill_now').textContent = `Ø 1 min ${fmt(meanH('prefill', 60))} tok/s`;
+  lineChart('c_slots', [{key: 'slots_decoding', color: '--s1', name: 'Decode'}, {key: 'slots_reading', color: '--s4', name: 'Prefill'}], {unit: 'Slots', max: lastSnap && lastSnap.batch ? lastSnap.batch.slots : 0, digits: (V.d === H ? 0 : 1)});
+  $('lg_slots').innerHTML = lgItem('--s1', 'Decode', fmt(lastH('slots_decoding'))) + lgItem('--s4', 'Prefill', fmt(lastH('slots_reading')));
+  $('c_slots_now').textContent = lastSnap && lastSnap.batch ? `jetzt ${fmt(lastH('slots_busy'))} von ${fmt(lastSnap.batch.slots)}` : '';
   lineChart('c_power', [{key: 'wall', color: '--s2', name: 'Steckdose'}, {key: 'power', color: '--s1', name: 'GPU'}], {unit: 'W'});
   $('lg_power').innerHTML = lgItem('--s2', 'Steckdose (gesch.)', fmt(lastH('wall'))) + lgItem('--s1', 'GPU', fmt(lastH('power')));
   lineChart('c_cpu', [{key: 'cpu', color: '--s1'}], {unit: '%', max: 100});
@@ -1064,8 +1137,9 @@ function render(s) {
     el.classList.toggle('stale', lv == null && last != null);
     el.innerHTML = U(lv != null ? fmt(lv, d) : last ? fmt(last.tps, d) : '–', 'tok/s'); };
   const gen = live.state === 'generating', rd = live.state === 'reading';
-  showNow('decNow', s.batch && s.batch.decoding ? s.batch.tok_s_sum : gen ? live.tok_s : null, ld, 1);
-  $('decSub').textContent = s.batch && s.batch.decoding ? `Σ ${s.batch.decoding} Slots · neuester ${fmt(live.tok_s, 1)} tok/s`
+  const rt = s.rates || {};
+  showNow('decNow', s.batch && s.batch.decoding ? (rt.decode_5s ?? s.batch.tok_s_sum) : gen ? live.tok_s : null, ld, 1);
+  $('decSub').textContent = s.batch && s.batch.decoding ? `${s.batch.decoding} Slots · Ø 5 s · Ø 1 min ${fmt(rt.decode_60s)} tok/s`
     : gen ? `${fmt(live.generated)} von ${fmt(live.max_tokens)} Tokens · Ø ${fmt(live.tok_s_mean, 1)}`
     : rd ? 'liest gerade den Prompt' : ld ? `letzter Request · ${fmt(ld.tokens)} Tokens · ${ago(ld.at)}` : 'wartet auf Request';
   showNow('preNow', rd && live.prefill_tok_s_mean ? live.prefill_tok_s_mean : null, lp, 0);
@@ -1655,10 +1729,11 @@ function safeRender(d) {
 }
 async function boot() {
   try { const h = await (await fetch('api/history')).json(); pushHist(h); } catch (e) {}
+  if (rng !== '10m') setRange(rng);
   if (ONCE) { const d = await (await fetch('api/snapshot')).json(); safeRender(d); drawAll(); return; }
   const es = new EventSource('api/stream');
   let n = 0;
-  es.onmessage = ev => { const d = JSON.parse(ev.data); if (sseDown) sseDown = false; pushHist(d.point); safeRender(d.snap); if (n++ % 2 === 0) drawAll(); };
+  es.onmessage = ev => { const d = JSON.parse(ev.data); if (sseDown) sseDown = false; pushHist(d.point); mergeSettled(d.settled); safeRender(d.snap); if (n++ % 2 === 0) drawAll(); };
   es.onerror = () => { sseDown = true;
     setBadge('<span class="dot" style="background:var(--crit)"></span><span style="color:var(--crit)">Dashboard getrennt – verbinde neu …</span>'); renderAlarms(); };
 }

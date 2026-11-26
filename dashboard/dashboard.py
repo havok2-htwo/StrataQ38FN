@@ -32,6 +32,7 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -56,6 +57,7 @@ SETTINGS_RANGE = {"price_eur_kwh": (0, 10), "wall_idle_w": (0, 3000), "gpu_idle_
 BUCKETS = ("prefill", "decode", "idle", "offline")   # what the time the dashboard ran was spent on
 MAX_TICK_GAP = 15                       # a longer gap between two ticks = sleep/hang; it counts as 1 s
 HISTORY = 600                           # 10 minutes at 1 s
+COARSE_S, COARSE_N = 10, 2160           # the long view: means of 10 s, 6 hours (kept in <state>-history.json)
 SESSION_DIRS = [ROOT / "sessions-x"] + ([Path(r"C:\StrataQ38FN-sessions")] if IS_WIN else [])
 FETCH_TIMEOUT = 1.5                     # per source and tick (refused connections return at once)
 
@@ -554,11 +556,208 @@ def tail_lines(path, max_bytes=200_000):
         return []
 
 
+# ------------------------------------------------------------------------------------------------ throughput
+class RateMeter:
+    """Decode and prefill throughput (tokens per second of all slots together) from the slots' own counters.
+
+    The server's per-slot tok_s (generated / time since first_token) is not summed any more: a request that goes on
+    after a pause (STRATA_YIELD_SHORT, a resumed leg) gets a new first_token while generated still holds the tokens of
+    its earlier legs, so for a moment one slot reads 10,000+ tok/s (2026-11-26 11:53:05: 15,434 with 2 slots busy),
+    and a sum of per-request means is not the rate of the last second either.  Instead every tick counts what each
+    slot's `generated` grew by since the last tick (a request alone on --batch's solo path, or without --batch: the
+    top-level live fields as slot -1).
+
+    Prefill: a slot's prompt_read is a position in the prompt (the reused part included) and the engine reports it only
+    now and then - a read of a few hundred tokens after a held conversation (the common case) shows none.  So when a
+    request starts decoding, its read is estimated as prompt length - the tokens its slot held before (within a few
+    tokens in the samples of 2026-11-26), and only a plausible growth between two progress reports counts live.
+
+    All of that is provisional.  When the finished request shows up in /metrics' requests, its own numbers settle it
+    for every slot session (leg) it ran in: the decode tokens it made that were not counted (after its slot was last
+    seen; or counted too many: taken back where they were counted), and its prompt_read replaces whatever was counted
+    for its prompt, spread over the time it was read (end of reading = start + first_engine_token_s, length prompt_ms).
+    tick() returns these as (key, t0, t1, tokens) for the history to add in place (negative: taken back)."""
+    SLOT_RATE_MAX = 400.0       # tok/s one slot cannot reach (a resumed leg's first look is above it: counted from there)
+    SLOT_READ_MAX = 20000.0     # tok/s one slot cannot read (a bigger jump of prompt_read is another position)
+    START_SLACK_S = 1.5         # the same request in a slot: same prompt length and start time within this
+    ENDED_KEEP_S = 900.0        # an ended slot session waits this long for its request record
+    RECORD_WAIT_S = 15.0        # a record whose request still shows in a slot waits this long for the slot to end
+    EST_MAX = 8192              # the most tokens a prefill estimate counts before the record settles it
+    UNSEEN_MAX_S = 2.0          # a record without a session: counted when the request was this short (between 2 ticks)
+
+    def __init__(self):
+        self.sessions = {}      # slot -> the request running in it
+        self.ended = []         # sessions whose slot went idle / changed, not yet settled by a request record
+        self.waiting = []       # (record, until): records whose request still runs in a slot
+        self.held = {}          # slot -> tokens it holds for the next turn (the estimate's base)
+        self.since = None       # first tick: what lies before it is not this meter's
+
+    def reset(self, now):
+        """The engine went away: its running requests end here (their records may still come)."""
+        for slot in list(self.sessions):
+            self._end(slot, now)
+        self.held = {}
+
+    @staticmethod
+    def slots_of(live, mtime):
+        """Every slot as (slot, state, prompt_tokens, started, prompt_read, generated, tok_s, held); a request outside
+        the slots (without --batch, or alone on its solo path) as slot -1."""
+        slots = list(live.get("slots") or [])
+        st = live.get("state")
+        if st in ("reading", "generating") and (not slots or (live.get("outside_slots") and
+                                                             all((x.get("state") or "idle") == "idle" for x in slots))):
+            slots.append({"slot": -1, "state": "reading" if st == "reading" else "decoding",
+                          "prompt_tokens": live.get("prompt_tokens"), "prompt_read": live.get("prompt_read"),
+                          "generated": live.get("generated"), "elapsed_s": live.get("elapsed_s"),
+                          "tok_s": live.get("tok_s_mean")})
+        out = []
+        for s in slots:
+            state = s.get("state") or "idle"
+            if state == "idle":
+                out.append((s.get("slot"), "idle", 0, 0, 0, 0, None, s.get("held_tokens") or 0))
+                continue
+            out.append((s.get("slot"), "reading" if state == "reading" else "decoding", s.get("prompt_tokens") or 0,
+                        mtime - (s.get("elapsed_s") or 0), s.get("prompt_read") or 0, s.get("generated") or 0,
+                        s.get("tok_s"), None))
+        return out
+
+    def _end(self, slot, now):
+        s = self.sessions.pop(slot)
+        s["ended_t"] = now
+        self.ended.append(s)
+        self.held[slot] = s["prompt_tokens"] + (s["gen"] or 0)    # (an idle slot's held_tokens replace it)
+
+    def tick(self, now, prev_t, live, mtime, records):
+        """One tick (prev_t: the one before): (decode tokens, prefill tokens) since then, and the late corrections."""
+        self.since = self.since or now
+        dt = max(1.0, now - prev_t)
+        dec = pre = 0
+        busy = set()
+        for slot, state, pt, started, read, gen, tok_s, held in self.slots_of(live or {}, mtime or now):
+            if state == "idle":
+                if slot in self.sessions:
+                    self._end(slot, now)
+                self.held[slot] = held
+                continue
+            busy.add(slot)
+            s = self.sessions.get(slot)
+            if s is not None and (s["prompt_tokens"] != pt or abs(s["started"] - started) > self.START_SLACK_S):
+                self._end(slot, now)
+                s = None
+            if s is None:
+                s = self.sessions[slot] = {"prompt_tokens": pt, "started": started, "pos": 0, "plog": [],
+                                           "gen": None, "dec": 0, "dec_t0": None, "last_t": now, "ended_t": None,
+                                           "base": self.held.get(slot)}
+            if state == "reading":
+                if read:
+                    grow = read - s["pos"]
+                    if s["pos"] and 0 < grow <= self.SLOT_READ_MAX * dt:
+                        pre += grow
+                        s["plog"].append((prev_t, now, grow))
+                    s["pos"] = read
+            else:
+                if s["gen"] is None:
+                    # first look at it decoding: what it generated since its first token - unless that comes out
+                    # faster than a slot can go (the tokens of an earlier leg) or the first token came before the
+                    # last tick (the dashboard just started, the engine was away): then only from here on
+                    since_ft = gen / tok_s if tok_s else 0.0
+                    old = tok_s and (tok_s > self.SLOT_RATE_MAX or since_ft > now - prev_t + self.START_SLACK_S)
+                    fresh = 0 if old else gen
+                    # its read is done: prompt - what the slot held, less what the progress reports showed (a slot
+                    # that held another, shorter chat would make a whole prompt of it: only when it held most of this
+                    # one, and never more than EST_MAX - a longer read reports its progress)
+                    base = s["base"]
+                    seen = sum(x[2] for x in s["plog"])
+                    est = min(self.EST_MAX, pt - base - seen) if base and base * 2 >= pt and pt > base else 0
+                    if est > 0:
+                        pre += est
+                        s["plog"].append((prev_t, now, est))
+                else:
+                    fresh = max(0, gen - s["gen"])
+                if fresh:
+                    dec += fresh
+                    s["dec"] += fresh
+                    s["dec_t0"] = s["dec_t0"] or prev_t
+                s["gen"] = gen if s["gen"] is None else max(gen, s["gen"])
+            s["last_t"] = now
+        for slot in [k for k in self.sessions if k not in busy]:
+            self._end(slot, now)
+        late = []
+        waiting, self.waiting = self.waiting + [(r, now + self.RECORD_WAIT_S) for r in records], []
+        for r, until in waiting:
+            if now < until and any(self._legs(r, list(self.sessions.values()))):
+                self.waiting.append((r, until))         # still in a slot: settled once it ended there
+            else:
+                late += self._settle(r)
+        self.ended = [s for s in self.ended if now - s["ended_t"] < self.ENDED_KEEP_S]
+        return dec, pre, late
+
+    @staticmethod
+    def _legs(r, sessions):
+        """The slot sessions a request ran in: its prompt length, or - moved from the solo path into a slot, or a
+        later pass of the engine - its prompt plus what it had generated by then; started while it ran."""
+        start = r.get("time") or 0
+        end = start + (r.get("duration_s") or 0)
+        pts = {r.get("prompt_tokens"), r.get("prompt_total")} - {None}
+        p = min(pts) if pts else 0
+        g = r.get("engine_generated") or r.get("output_tokens") or 0
+        return [s for s in sessions if start - 2 <= s["started"] <= end + 2 and
+                (s["prompt_tokens"] in pts or (p < s["prompt_tokens"] <= p + g and s["started"] <= end - 0.3))]
+
+    def _settle(self, r):
+        start = r.get("time") or 0                  # the request's start (its end: + duration_s)
+        end = start + (r.get("duration_s") or 0)
+        since = self.since or 0
+        gen = r.get("engine_generated") or r.get("output_tokens") or 0
+        read = r.get("prompt_read")
+        if read is None:
+            read = max(0, (r.get("prompt_tokens") or 0) - (r.get("reused") or 0))
+        pe = min(end, start + (r.get("first_engine_token_s") or 0))
+        p0 = pe - (r.get("prompt_ms") or 0) / 1000
+        if p0 < since:                              # (read before this meter ran: not its to count)
+            read = 0 if pe <= since else read * (pe - since) / (pe - p0)
+            p0 = since
+        legs = self._legs(r, self.ended)
+        out = []
+        if not legs:
+            if end < since or (r.get("duration_s") or 0) > self.UNSEEN_MAX_S:
+                return []                           # seen under another key, or from before this meter ran
+            if gen:
+                out.append(("decode", end - (r.get("decode_ms") or 0) / 1000, end, gen))
+            if read > 0:
+                out.append(("prefill", p0, pe, read))
+            return out
+        for s in legs:
+            self.ended.remove(s)
+        # decode: what it made that the live counters did not see (or saw twice)
+        seen = sum(s["dec"] for s in legs)
+        last = max(legs, key=lambda c: c["last_t"])
+        diff = gen - seen
+        if diff > 0:
+            gap = max(0.0, end - last["last_t"])
+            if diff <= self.SLOT_RATE_MAX * (gap + 1):
+                out.append(("decode", last["last_t"], max(end, last["last_t"]), diff))
+            else:                                   # a stretch no tick saw: over its decode time
+                d0 = max(since, end - (r.get("decode_ms") or 0) / 1000)
+                if end > d0:
+                    out.append(("decode", d0, end, diff * (end - d0) / max(1e-3, (r.get("decode_ms") or 0) / 1000)))
+        elif diff < 0:
+            for s in legs:
+                if s["dec"]:
+                    out.append(("decode", s["dec_t0"], s["last_t"], diff * s["dec"] / seen))
+        # prefill: the estimates and progress counted live are taken back, the record's own count goes in their place
+        for s in legs:
+            out += [("prefill", a, b, -tok) for a, b, tok in s["plog"]]
+        if read > 0:
+            out.append(("prefill", p0, pe, read))
+        return out
+
+
 # ------------------------------------------------------------------------------------------------ collector
 class Collector(threading.Thread):
     def __init__(self, sources=None, strata_path=None, log_path=None, engine_config=None, discover=True):
         super().__init__(daemon=True)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()            # (_spread takes it inside tick's own)
         # configured sources: (url, api key or "") - the key never leaves this process
         self.sources = [(u.rstrip("/"), read_key(k) if k else "") for u, k in (sources or default_sources())]
         self.discover = discover
@@ -569,6 +768,14 @@ class Collector(threading.Thread):
         self.engine_config = Path(engine_config) if engine_config else None
         self.letters = disk_letters()
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
+        self.meter = RateMeter()
+        self.meter_error = None
+        self.carry = {"decode": 0.0, "prefill": 0.0}     # late tokens that fall into the tick still open
+        self.coarse = collections.OrderedDict()          # 10-s bucket number -> {"t": .., key: mean}
+        self.coarse_from = None                          # the oldest bucket a late count touched (rebuilt next tick)
+        self.coarse_file = STATE_FILE.with_name(STATE_FILE.stem + "-history.json")
+        self.load_coarse()
+        self.last_coarse_save = time.time()
         self.snapshot = {}
         self.state = self.load_state()
         self.prev_disk = None
@@ -747,12 +954,15 @@ class Collector(threading.Thread):
         return None, status
 
     def account_requests(self, m):
+        """Counts the requests not seen before into the totals; returns them."""
         st = self.state
+        new = []
         for r in m.get("requests") or []:
             key = f"{r.get('time')}-{r.get('prompt_tokens')}-{r.get('output_tokens')}"
             if key in self.seen_requests:
                 continue
             self.seen_requests.add(key)
+            new.append(r)
             st["requests"] += 1
             pt, reused = r.get("prompt_tokens") or 0, r.get("reused") or 0
             read = r.get("prompt_read") if r.get("prompt_read") is not None else max(0, pt - reused)
@@ -793,6 +1003,7 @@ class Collector(threading.Thread):
                 pps = read / (r["prompt_ms"] / 1000)
                 if pps > st["peak_prefill"]:
                     st["peak_prefill"], st["peak_prefill_at"] = pps, r.get("time")
+        return new
 
     def disk_sample(self, now):
         cur = psutil.disk_io_counters(perdisk=True) or {}
@@ -1018,8 +1229,8 @@ class Collector(threading.Thread):
         com = commit_info()
         sio = self.io_sample(io, now)
         lc = self.log_sample(now)
+        new_records = self.account_requests(m) if m else []
         if m:
-            self.account_requests(m)
             self.last_m = m
             self.last_seen = now
         shown = m or self.last_m or {}             # offline: keep the last engine facts and requests, marked stale
@@ -1047,35 +1258,51 @@ class Collector(threading.Thread):
         if wall > st.get("peak_wall", 0):
             st["peak_wall"], st["peak_wall_at"] = wall, now
         h = self.hist
-        h["t"].append(now)
-        # decode: with --batch all slots together, else the running request
-        if batch:
-            h["decode"].append(batch["tok_s_sum"])
-        else:
-            h["decode"].append(live.get("tok_s") if live.get("state") == "generating" else 0)
-        h["prefill"].append(live.get("prefill_tok_s_mean") if live.get("state") == "reading" else 0)
-        h["slots_busy"].append(batch["busy"] if batch else None)
-        h["power"].append(power)
-        h["wall"].append(wall)
-        h["strata_r"].append(sio["engine"]["read_mbs"])
-        h["strata_w"].append(sio["engine"]["write_mbs"])
-        h["gpu_util"].append(hw.get("gpu_util"))
-        h["vram_used"].append(hw.get("gpu_mem_used"))
-        h["pcie_rx"].append(hw.get("gpu_pcie_rx_mb"))
-        h["pcie_tx"].append(hw.get("gpu_pcie_tx_mb"))
-        for g in gpus:
-            i = g["index"]
-            h[f"gpu{i}_util"].append(g.get("util"))
-            h[f"gpu{i}_power"].append(g.get("power"))
-            h[f"gpu{i}_rx"].append(g.get("pcie_rx_mb"))
-            h[f"gpu{i}_tx"].append(g.get("pcie_tx_mb"))
-            h[f"gpu{i}_temp"].append(g.get("temp"))
-        h["ram_used"].append(com["phys_total"] - com["phys_avail"])
-        h["commit_used"].append(com["commit_used"])
-        h["cpu"].append(hw.get("cpu"))
-        for label, d in drives.items():
-            h[f"disk_r_{label}"].append(d["read_mbs"])
-            h[f"disk_w_{label}"].append(d["write_mbs"])
+        prev_t = h["t"][-1] if h["t"] else now - 1
+        # throughput of all slots together: what their counters grew by since the last tick (RateMeter), plus late
+        # tokens that fell into this tick; what the finished requests settle later is added in place (_spread)
+        try:
+            if m:
+                dec, pre, late = self.meter.tick(now, prev_t, live, m.get("time"), new_records)
+            else:
+                self.meter.reset(now)
+                dec, pre, late = 0, 0, []
+        except Exception as e:                      # never a tick without its history point
+            self.meter_error = repr(e)
+            self.meter = RateMeter()
+            dec, pre, late = 0, 0, []
+        dt = max(0.2, now - prev_t)
+        with self.lock:                             # (a reader sees every column of a tick, or none)
+            h["t"].append(now)
+            h["decode"].append((dec + self.carry["decode"]) / dt)
+            h["prefill"].append((pre + self.carry["prefill"]) / dt)
+            self.carry = {"decode": 0.0, "prefill": 0.0}
+            for key, t0, t1, tokens in late:
+                self._spread(key, t0, t1, tokens)
+            h["slots_busy"].append(batch["busy"] if batch else None)
+            h["slots_reading"].append(batch["reading"] if batch else None)
+            h["slots_decoding"].append(batch["decoding"] if batch else None)
+            h["power"].append(power)
+            h["wall"].append(wall)
+            h["strata_r"].append(sio["engine"]["read_mbs"])
+            h["strata_w"].append(sio["engine"]["write_mbs"])
+            h["gpu_util"].append(hw.get("gpu_util"))
+            h["vram_used"].append(hw.get("gpu_mem_used"))
+            h["pcie_rx"].append(hw.get("gpu_pcie_rx_mb"))
+            h["pcie_tx"].append(hw.get("gpu_pcie_tx_mb"))
+            for g in gpus:
+                i = g["index"]
+                h[f"gpu{i}_util"].append(g.get("util"))
+                h[f"gpu{i}_power"].append(g.get("power"))
+                h[f"gpu{i}_rx"].append(g.get("pcie_rx_mb"))
+                h[f"gpu{i}_tx"].append(g.get("pcie_tx_mb"))
+                h[f"gpu{i}_temp"].append(g.get("temp"))
+            h["ram_used"].append(com["phys_total"] - com["phys_avail"])
+            h["commit_used"].append(com["commit_used"])
+            h["cpu"].append(hw.get("cpu"))
+            for label, d in drives.items():
+                h[f"disk_r_{label}"].append(d["read_mbs"])
+                h[f"disk_w_{label}"].append(d["write_mbs"])
         # Strata's share of all SSD traffic since the meter started (both counted only while the dashboard runs)
         base = st.get("disk_at_meter") or {}
         disk_r = sum(v["read"] - (base.get(k) or {}).get("read", 0) for k, v in st["disk"].items())
@@ -1137,17 +1364,144 @@ class Collector(threading.Thread):
             "timing": lc.get("timing"), "suffix": lc.get("suffix"),
             "log": str(lc.get("path")) if lc.get("path") else None,
             "requests": reqs[:12],
+            "rates": {**self.rates_view(), "error": self.meter_error},
         }
         with self.lock:
             self.snapshot = snap
+        self._coarse_rebuild()
         if now - self.last_save > 15:
             self.save_state()
             self.last_save = now
+        if now - self.last_coarse_save > 60:
+            self.save_coarse()
+            self.last_coarse_save = now
 
-    def history(self, seconds):
+    # ---- history: 1 s for 10 minutes, 10-s means for 6 hours
+    def _spread(self, key, t0, t1, tokens):
+        """Adds tokens made between t0 and t1 to the history, each tick its share by overlap (a tick holds the rate of
+        the time since the tick before).  The share after the newest tick comes with the next one; the share before
+        the 1-s history goes into the 10-s means."""
+        t, v = self.hist["t"], self.hist[key]
+        if not t or not tokens:
+            return
+        if t1 - t0 < 1e-3:
+            t0 = t1 - 1e-3
+        span = t1 - t0
+        if t1 > t[-1]:
+            self.carry[key] += tokens * (t1 - max(t0, t[-1])) / span
+        lo = t[0] - 1.0
+        first = int(lo // COARSE_S) + 1             # (the same as _coarse_rebuild's)
+        if t0 < lo:
+            self._spread_coarse(key, t0, min(t1, lo), tokens / span)
+        off = len(t) - len(v)
+        with self.lock:
+            for i in range(len(t) - 1, max(off, 0) - 1, -1):
+                a, b = (t[i - 1] if i else lo), t[i]
+                if b <= t0:
+                    break
+                o = min(b, t1) - max(a, t0)
+                if o > 0:
+                    v[i - off] = (v[i - off] or 0) + tokens * o / span / max(0.2, b - a)
+                    bk = int(b // COARSE_S)
+                    if bk < first:              # the oldest bucket, only partly in the 1-s history: never rebuilt
+                        e = self.coarse.get(bk)
+                        if e is not None:
+                            e[key] = (e.get(key) or 0) + tokens * o / span / COARSE_S
+                    else:
+                        self.coarse_from = bk if self.coarse_from is None else min(self.coarse_from, bk)
+
+    def _spread_coarse(self, key, t0, t1, rate):
+        with self.lock:
+            for bk in range(int(t0 // COARSE_S), int(t1 // COARSE_S) + 1):
+                e = self.coarse.get(bk)
+                o = min(t1, (bk + 1) * COARSE_S) - max(t0, bk * COARSE_S)
+                if e is not None and o > 0:
+                    e[key] = (e.get(key) or 0) + rate * o / COARSE_S
+
+    def _coarse_rebuild(self):
+        """The 10-s means of the buckets the 1-s history holds completely: the open one and the one just closed
+        every tick, from coarse_from on when late tokens changed older ticks.  Older buckets stay as they are."""
+        t = list(self.hist["t"])
+        if not t:
+            return
+        first = int((t[0] - 1.0) // COARSE_S) + 1
+        cur = int(t[-1] // COARSE_S)
+        start = max(first, min(cur - 1, self.coarse_from if self.coarse_from is not None else cur))
+        self.coarse_from = None
+        idx = [i for i, ti in enumerate(t) if ti // COARSE_S >= start]
+        if not idx:
+            return
+        cols = {k: (len(t) - len(v), list(v)) for k, v in self.hist.items() if k != "t"}
+        groups = collections.defaultdict(list)
+        for i in idx:
+            groups[int(t[i] // COARSE_S)].append(i)
+        out = {}
+        for bk, ii in groups.items():
+            e = {"t": t[ii[-1]]}
+            for k, (off, vals) in cols.items():
+                xs = [vals[i - off] for i in ii if i >= off and vals[i - off] is not None]
+                e[k] = sum(xs) / len(xs) if xs else None
+            out[bk] = e
+        with self.lock:
+            self.coarse.update(out)
+            while len(self.coarse) > COARSE_N:
+                self.coarse.popitem(last=False)
+
+    def load_coarse(self):
+        try:
+            rows = json.loads(self.coarse_file.read_text(encoding="utf-8"))
+            cut = time.time() - COARSE_S * COARSE_N
+            for bk, e in rows:
+                if e.get("t", 0) >= cut:
+                    self.coarse[int(bk)] = e
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+
+    def save_coarse(self):
+        with self.lock:
+            rows = [[bk, {k: (round(v, 2) if isinstance(v, float) else v) for k, v in e.items()}]
+                    for bk, e in self.coarse.items()]
+        try:
+            tmp = self.coarse_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(rows, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, self.coarse_file)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _out(v):
+        return round(max(0.0, v), 2) if isinstance(v, float) else v      # (a taken-back estimate: never below 0)
+
+    def history(self, seconds, keys=None):
         with self.lock:
             n = min(len(self.hist["t"]), seconds)
-            return {k: list(v)[-n:] for k, v in self.hist.items()}
+            return {k: [self._out(x) for x in list(v)[-n:]] for k, v in self.hist.items() if not keys or k in keys}
+
+    def history_since(self, t_after):
+        """The 1-s points newer than t_after (the stream sends each tick once)."""
+        with self.lock:
+            t = list(self.hist["t"])
+            n = len(t) - next((i for i in range(len(t) - 1, -1, -1) if self._out(t[i]) <= t_after), -1) - 1
+            return {k: [self._out(x) for x in list(v)[-n:]] if n else [] for k, v in self.hist.items()}
+
+    def coarse_history(self, keys=None):
+        with self.lock:
+            rows = list(self.coarse.values())
+        ks = sorted({k for e in rows for k in e} - {"t"})
+        out = {"t": [e["t"] for e in rows]}
+        for k in ks:
+            if not keys or k in keys:
+                out[k] = [self._out(e.get(k)) for e in rows]
+        return out
+
+    def rates_view(self):
+        """Throughput of the last 5 s and 60 s (tokens per second, all slots)."""
+        h = self.hist
+        def mean(k, n):
+            v = list(h[k])[-n:]
+            return sum(v) / len(v) if v else None
+        return {"decode_5s": mean("decode", 5), "decode_60s": mean("decode", 60),
+                "prefill_5s": mean("prefill", 5), "prefill_60s": mean("prefill", 60)}
 
     def get(self):
         with self.lock:
@@ -1238,7 +1592,12 @@ def make_handler(col, ctl=None, adm=None):
             elif path == "/api/snapshot":
                 self._send(200, json.dumps(col.get()).encode(), "application/json")
             elif path == "/api/history":
-                self._send(200, json.dumps(col.history(HISTORY)).encode(), "application/json")
+                q = urllib.parse.parse_qs(self.path.partition("?")[2])
+                keys = set(",".join(q.get("keys", [])).split(",")) - {""} or None
+                if keys:
+                    keys.add("t")
+                h = col.coarse_history(keys) if q.get("res") == [str(COARSE_S)] else col.history(HISTORY, keys)
+                self._send(200, json.dumps(h).encode(), "application/json")
             elif path == "/api/control" and ctl:
                 self._send(200, json.dumps(ctl.view(self._ctl_token())).encode(), "application/json")
             elif path == "/api/strata" and adm:
@@ -1253,8 +1612,15 @@ def make_handler(col, ctl=None, adm=None):
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
                 try:
+                    sent, n = (col.history(1).get("t") or [0])[-1], 0
                     while True:
-                        data = {"snap": col.get(), "point": col.history(1)}
+                        point = col.history_since(sent)
+                        if point.get("t"):
+                            sent = point["t"][-1]
+                        data = {"snap": col.get(), "point": point}
+                        if n % 5 == 0:      # throughput settled later by the finished requests (RateMeter)
+                            data["settled"] = col.history(HISTORY, {"t", "decode", "prefill"})
+                        n += 1
                         self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
                         self.wfile.flush()
                         time.sleep(1)
@@ -1354,6 +1720,7 @@ def main():
         pass
     finally:
         col.save_state()
+        col.save_coarse()
 
 
 if __name__ == "__main__":
