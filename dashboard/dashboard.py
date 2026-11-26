@@ -58,6 +58,8 @@ BUCKETS = ("prefill", "decode", "idle", "offline")   # what the time the dashboa
 MAX_TICK_GAP = 15                       # a longer gap between two ticks = sleep/hang; it counts as 1 s
 HISTORY = 600                           # 10 minutes at 1 s
 COARSE_S, COARSE_N = 10, 2160           # the long view: means of 10 s, 6 hours (kept in <state>-history.json)
+DAY_S, DAY_N = 60, 1440                 # the 24-h utilisation: means of 1 minute (same file)
+DAY_KEYS = ("active", "slots_busy", "slots_pct", "gpu_util", "decode", "prefill", "wall")
 SESSION_DIRS = [ROOT / "sessions-x"] + ([Path(r"C:\StrataQ38FN-sessions")] if IS_WIN else [])
 FETCH_TIMEOUT = 1.5                     # per source and tick (refused connections return at once)
 
@@ -578,7 +580,10 @@ class RateMeter:
     for its prompt, spread over the time it was read (end of reading = start + first_engine_token_s, length prompt_ms).
     tick() returns these as (key, t0, t1, tokens) for the history to add in place (negative: taken back)."""
     SLOT_RATE_MAX = 400.0       # tok/s one slot cannot reach (a resumed leg's first look is above it: counted from there)
-    SLOT_READ_MAX = 20000.0     # tok/s one slot cannot read (a bigger jump of prompt_read is another position)
+    SLOT_READ_MAX = 8000.0      # tok/s one slot cannot read (a bigger jump of prompt_read is another position;
+                                # measured up to 4,700 on the 3090s, 2026-11-26)
+    READ_SPREAD_RATE = 6000.0   # a record's read is spread over at least prompt_read / this: a request in legs
+                                # sums prompt_read but keeps only the longest leg's prompt_ms (server.py merge_legs)
     START_SLACK_S = 1.5         # the same request in a slot: same prompt length and start time within this
     ENDED_KEEP_S = 900.0        # an ended slot session waits this long for its request record
     RECORD_WAIT_S = 15.0        # a record whose request still shows in a slot waits this long for the slot to end
@@ -713,7 +718,7 @@ class RateMeter:
         if read is None:
             read = max(0, (r.get("prompt_tokens") or 0) - (r.get("reused") or 0))
         pe = min(end, start + (r.get("first_engine_token_s") or 0))
-        p0 = pe - (r.get("prompt_ms") or 0) / 1000
+        p0 = max(start, pe - max((r.get("prompt_ms") or 0) / 1000, read / self.READ_SPREAD_RATE))
         if p0 < since:                              # (read before this meter ran: not its to count)
             read = 0 if pe <= since else read * (pe - since) / (pe - p0)
             p0 = since
@@ -773,6 +778,7 @@ class Collector(threading.Thread):
         self.carry = {"decode": 0.0, "prefill": 0.0}     # late tokens that fall into the tick still open
         self.coarse = collections.OrderedDict()          # 10-s bucket number -> {"t": .., key: mean}
         self.coarse_from = None                          # the oldest bucket a late count touched (rebuilt next tick)
+        self.day = collections.OrderedDict()             # minute number -> {"t": .., key: mean} (DAY_KEYS)
         self.coarse_file = STATE_FILE.with_name(STATE_FILE.stem + "-history.json")
         self.load_coarse()
         self.last_coarse_save = time.time()
@@ -1282,6 +1288,11 @@ class Collector(threading.Thread):
             h["slots_busy"].append(batch["busy"] if batch else None)
             h["slots_reading"].append(batch["reading"] if batch else None)
             h["slots_decoding"].append(batch["decoding"] if batch else None)
+            # utilisation: a request running (in a slot or outside), and the share of slots busy
+            running = (batch["busy"] if batch else 0) + int(live.get("outside_slots") or 0)
+            h["active"].append(None if m is None else 100.0 if running or live.get("state") in ("reading", "generating")
+                               else 0.0)
+            h["slots_pct"].append(100.0 * batch["busy"] / batch["slots"] if batch and batch["slots"] else None)
             h["power"].append(power)
             h["wall"].append(wall)
             h["strata_r"].append(sio["engine"]["read_mbs"])
@@ -1446,24 +1457,47 @@ class Collector(threading.Thread):
             self.coarse.update(out)
             while len(self.coarse) > COARSE_N:
                 self.coarse.popitem(last=False)
+            self._day_rebuild(min(out), max(out))
+
+    def _day_rebuild(self, b0, b1):
+        """The minutes the 10-s buckets b0..b1 belong to, from their means (called with the lock)."""
+        per = DAY_S // COARSE_S
+        for mn in range(b0 // per, b1 // per + 1):
+            es = [self.coarse[b] for b in range(mn * per, (mn + 1) * per) if b in self.coarse]
+            if not es:
+                continue
+            e = {"t": es[-1]["t"]}
+            for k in DAY_KEYS:
+                xs = [x.get(k) for x in es if x.get(k) is not None]
+                e[k] = sum(xs) / len(xs) if xs else None
+            self.day[mn] = e
+            self.day.move_to_end(mn)
+        while len(self.day) > DAY_N:
+            self.day.popitem(last=False)
 
     def load_coarse(self):
         try:
-            rows = json.loads(self.coarse_file.read_text(encoding="utf-8"))
-            cut = time.time() - COARSE_S * COARSE_N
-            for bk, e in rows:
-                if e.get("t", 0) >= cut:
-                    self.coarse[int(bk)] = e
+            data = json.loads(self.coarse_file.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                data = {"coarse": data}
+            now = time.time()
+            for store, rows, keep in ((self.coarse, data.get("coarse") or [], COARSE_S * COARSE_N),
+                                      (self.day, data.get("day") or [], DAY_S * DAY_N)):
+                for bk, e in rows:
+                    if e.get("t", 0) >= now - keep:
+                        store[int(bk)] = e
+            if self.coarse and not self.day:            # (a file from before the 24-h view: its minutes from the 6 h)
+                self._day_rebuild(min(self.coarse), max(self.coarse))
         except (OSError, ValueError, TypeError, AttributeError):
             pass
 
     def save_coarse(self):
         with self.lock:
-            rows = [[bk, {k: (round(v, 2) if isinstance(v, float) else v) for k, v in e.items()}]
-                    for bk, e in self.coarse.items()]
+            data = {name: [[bk, {k: (round(v, 2) if isinstance(v, float) and k != "t" else v) for k, v in e.items()}]
+                           for bk, e in store.items()] for name, store in (("coarse", self.coarse), ("day", self.day))}
         try:
             tmp = self.coarse_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(rows, separators=(",", ":")), encoding="utf-8")
+            tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
             os.replace(tmp, self.coarse_file)
         except OSError:
             pass
@@ -1484,9 +1518,9 @@ class Collector(threading.Thread):
             n = len(t) - next((i for i in range(len(t) - 1, -1, -1) if self._out(t[i]) <= t_after), -1) - 1
             return {k: [self._out(x) for x in list(v)[-n:]] if n else [] for k, v in self.hist.items()}
 
-    def coarse_history(self, keys=None):
+    def coarse_history(self, keys=None, day=False):
         with self.lock:
-            rows = list(self.coarse.values())
+            rows = list((self.day if day else self.coarse).values())
         ks = sorted({k for e in rows for k in e} - {"t"})
         out = {"t": [e["t"] for e in rows]}
         for k in ks:
@@ -1596,7 +1630,9 @@ def make_handler(col, ctl=None, adm=None):
                 keys = set(",".join(q.get("keys", [])).split(",")) - {""} or None
                 if keys:
                     keys.add("t")
-                h = col.coarse_history(keys) if q.get("res") == [str(COARSE_S)] else col.history(HISTORY, keys)
+                res = (q.get("res") or [""])[0]
+                h = (col.coarse_history(keys) if res == str(COARSE_S) else col.coarse_history(keys, day=True)
+                     if res == str(DAY_S) else col.history(HISTORY, keys))
                 self._send(200, json.dumps(h).encode(), "application/json")
             elif path == "/api/control" and ctl:
                 self._send(200, json.dumps(ctl.view(self._ctl_token())).encode(), "application/json")

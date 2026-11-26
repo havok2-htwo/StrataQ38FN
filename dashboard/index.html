@@ -243,6 +243,7 @@ tr:last-child td { border-bottom: 0; }
 .charts { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
 .charts > .chart-card { grid-column: span 2; }
 .charts > .chart-card.half { grid-column: span 3; }
+.charts > .chart-card.full { grid-column: 1 / -1; }
 .rng { display: flex; gap: 4px; align-items: center; margin: 0 0 10px; flex-wrap: wrap; }
 .rng .btn[aria-pressed="true"] { background: var(--s1); color: #fff; border-color: transparent; }
 .rng .hint { margin-left: 4px; }
@@ -311,7 +312,7 @@ footer p { color: var(--muted); font-size: 12px; margin: 10px 0 0; max-width: 11
   .m-kv .kvcols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 32px; }
   .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .charts > .chart-card, .charts > .chart-card.half { grid-column: auto; }
-  .charts > .chart-card:last-child { grid-column: 1 / -1; }
+  .charts > .chart-card:last-child, .charts > .chart-card.full { grid-column: 1 / -1; }
   .cg { display: none; }
   .settings form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -729,6 +730,10 @@ footer p { color: var(--muted); font-size: 12px; margin: 10px 0 0; max-width: 11
     <details class="det" id="detVerlauf" open>
       <summary><span>Verlauf (<span id="rngSum">10 min</span>)</span></summary>
       <div class="card" style="margin-top:8px">
+        <div class="charts" style="margin-bottom:12px">
+          <div class="chart-card full"><div class="chh"><h3>Auslastung 24 h %</h3><span class="now" id="c_day_now"></span></div><div class="lg" id="lg_day"></div>
+            <div class="chint">Mittel je Minute (der Zeitraum-Schalter darunter gilt hier nicht) · aktiv = mindestens ein Request läuft</div><svg class="chart" id="c_day"></svg></div>
+        </div>
         <div class="rng" role="group" aria-label="Zeitraum">
           <button type="button" class="btn" data-rng="10m" aria-pressed="true">10 min</button>
           <button type="button" class="btn" data-rng="1h" aria-pressed="false">1 h</button>
@@ -742,17 +747,19 @@ footer p { color: var(--muted); font-size: 12px; margin: 10px 0 0; max-width: 11
           <div class="chart-card"><div class="chh"><h3>Prefill tok/s</h3><span class="now" id="c_prefill_now"></span></div>
             <div class="chint">neu gelesene Prompt-Tokens je Sekunde (Cache-Treffer zählen nicht); kurze Reads geschätzt, mit Request-Ende exakt</div><svg class="chart" id="c_prefill"></svg></div>
           <div class="chart-card"><div class="chh"><h3>Batch-Slots belegt</h3><span class="now" id="c_slots_now"></span></div><div class="lg" id="lg_slots"></div><svg class="chart" id="c_slots"></svg></div>
-          <div class="cg">Strom, CPU &amp; RAM</div>
+          <div class="cg">Strom &amp; Effizienz</div>
           <div class="chart-card"><div class="chh"><h3>Leistung W</h3></div><div class="lg" id="lg_power"></div><svg class="chart" id="c_power"></svg></div>
+          <div class="chart-card"><div class="chh"><h3>Tokens je € (Mio)</h3><span class="now" id="c_eff_now"></span></div><div class="lg" id="lg_eff"></div>
+            <div class="chint">Tokens ÷ Stromkosten an der Steckdose (geschätzt), je 10 s; Leerlauf kostet mit</div><svg class="chart" id="c_eff"></svg></div>
           <div class="chart-card"><div class="chh"><h3>CPU %</h3><span class="now" id="c_cpu_now"></span></div><svg class="chart" id="c_cpu"></svg></div>
-          <div class="chart-card"><div class="chh"><h3 id="c_commit_t">Commit belegt GB</h3><span class="now" id="c_commit_now"></span></div><svg class="chart" id="c_commit"></svg></div>
           <div class="cg">GPUs</div>
           <div class="chart-card"><div class="chh"><h3>GPU-Last %</h3><span class="now" id="c_util_now"></span></div><div class="lg" id="lg_util"></div><svg class="chart" id="c_util"></svg></div>
           <div class="chart-card"><div class="chh"><h3>GPU-Temperatur °C</h3><span class="now" id="c_temp_now"></span></div><div class="lg" id="lg_temp"></div><svg class="chart" id="c_temp"></svg></div>
           <div class="chart-card"><div class="chh"><h3>PCIe je GPU MB/s (zur + von GPU)</h3><span class="now" id="c_pcie_now"></span></div><div class="lg" id="lg_pcie"></div><svg class="chart" id="c_pcie"></svg></div>
-          <div class="cg">Datenträger</div>
-          <div class="chart-card half"><div class="chh"><h3>SSD lesen MB/s</h3></div><div class="lg" id="lg_read"></div><svg class="chart" id="c_read"></svg></div>
-          <div class="chart-card half"><div class="chh"><h3>SSD schreiben MB/s</h3></div><div class="lg" id="lg_write"></div><svg class="chart" id="c_write"></svg></div>
+          <div class="cg">Datenträger &amp; RAM</div>
+          <div class="chart-card"><div class="chh"><h3>SSD lesen MB/s</h3></div><div class="lg" id="lg_read"></div><svg class="chart" id="c_read"></svg></div>
+          <div class="chart-card"><div class="chh"><h3>SSD schreiben MB/s</h3></div><div class="lg" id="lg_write"></div><svg class="chart" id="c_write"></svg></div>
+          <div class="chart-card"><div class="chh"><h3 id="c_commit_t">Commit belegt GB</h3><span class="now" id="c_commit_now"></span></div><svg class="chart" id="c_commit"></svg></div>
         </div>
       </div>
     </details>
@@ -1004,6 +1011,9 @@ function setRange(r) {
 }
 for (const b of document.querySelectorAll('[data-rng]')) b.onclick = () => setRange(b.dataset.rng);
 setInterval(loadCoarse, 10000);
+let HD = {};          // the 24-h minute means (api/history?res=60), every minute
+async function loadDay() { try { HD = await (await fetch('api/history?res=60')).json(); drawAll(); } catch (e) {} }
+setInterval(loadDay, 60000);
 const lastH = k => { const a = H[k] || []; return a.length ? a[a.length - 1] : null; };
 const meanH = (k, n) => { const a = (H[k] || []).slice(-n).filter(v => v != null); return a.length ? a.reduce((x, y) => x + y, 0) / a.length : null; };
 
@@ -1013,7 +1023,7 @@ function lineChart(svgId, series, opts = {}) {
   const svg = $(svgId); if (!svg) return;
   const W = svg.clientWidth, Hh = svg.clientHeight || 150, L = 38, R = 8, T = 8, B = 18;
   if (!W) return;
-  const D = V.d, N = V.n;
+  const src = opts.data || V, D = src.d, N = src.n;
   const t = D.t || []; const n = t.length;
   let max = opts.max || 0;
   for (const s of series) for (const v of (D[s.key] || [])) if (v != null && v > max) max = v;
@@ -1024,13 +1034,17 @@ function lineChart(svgId, series, opts = {}) {
   for (let k = 0; k <= 2; k++) { const v = max * k / 2, yy = y(v);
     out += `<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="${k ? css('--grid') : css('--axis')}" stroke-width="1"/>`;
     out += `<text x="${L - 6}" y="${yy + 3}" text-anchor="end">${fmt(v, max < 10 ? 1 : 0)}</text>`; }
-  out += `<text x="${L}" y="${Hh - 4}">${V.label}</text><text x="${W - R}" y="${Hh - 4}" text-anchor="end">jetzt</text>`;
+  out += `<text x="${L}" y="${Hh - 4}">${src.label}</text><text x="${W - R}" y="${Hh - 4}" text-anchor="end">jetzt</text>`;
   for (const s of series) { const vals = D[s.key] || []; if (!vals.length) continue;
     const o = n - vals.length;      // (a series that started later: its points are the newest ticks)
-    let d = ''; vals.forEach((v, i) => { d += (i ? 'L' : 'M') + x(o + i).toFixed(1) + ',' + y(v).toFixed(1); });
-    if (series.length === 1) out += `<path d="${d}L${x(o + vals.length - 1)},${y(0)}L${x(o)},${y(0)}Z" fill="${css(s.color)}" opacity="0.12"/>`;
+    // (no value: a gap, not a line at 0)
+    let d = '', pen = false; vals.forEach((v, i) => { if (v == null) { pen = false; return; }
+      d += (pen ? 'L' : 'M') + x(o + i).toFixed(1) + ',' + y(v).toFixed(1); pen = true; });
+    if (!d) continue;
+    const f0 = vals.findIndex(v => v != null);
+    if (series.length === 1 && !vals.slice(f0).includes(null)) out += `<path d="${d}L${x(o + vals.length - 1)},${y(0)}L${x(o + f0)},${y(0)}Z" fill="${css(s.color)}" opacity="0.12"/>`;
     out += `<path d="${d}" fill="none" stroke="${css(s.color)}" stroke-width="${s.faint ? 1 : 2}"${s.faint ? ' opacity="0.4"' : ''} stroke-linejoin="round" stroke-linecap="round"${s.dash ? ' stroke-dasharray="4 3"' : ''}/>`;
-    const lv = vals[vals.length - 1]; out += `<circle cx="${x(o + vals.length - 1)}" cy="${y(lv)}" r="3" fill="${css(s.color)}" stroke="${css('--surface-2')}" stroke-width="2"/>`; }
+    const lv = vals[vals.length - 1]; if (lv != null) out += `<circle cx="${x(o + vals.length - 1)}" cy="${y(lv)}" r="3" fill="${css(s.color)}" stroke="${css('--surface-2')}" stroke-width="2"/>`; }
   out += `<line id="${svgId}_x" x1="0" x2="0" y1="${T}" y2="${Hh - B}" stroke="${css('--muted')}" stroke-width="1" visibility="hidden"/>`;
   out += `<rect x="${L}" y="0" width="${Math.max(0, W - L - R)}" height="${Hh}" fill="transparent"/>`;
   svg.innerHTML = out;
@@ -1073,6 +1087,29 @@ function drawAll() {
   $('c_slots_now').textContent = lastSnap && lastSnap.batch ? `jetzt ${fmt(lastH('slots_busy'))} von ${fmt(lastSnap.batch.slots)}` : '';
   lineChart('c_power', [{key: 'wall', color: '--s2', name: 'Steckdose'}, {key: 'power', color: '--s1', name: 'GPU'}], {unit: 'W'});
   $('lg_power').innerHTML = lgItem('--s2', 'Steckdose (gesch.)', fmt(lastH('wall'))) + lgItem('--s1', 'GPU', fmt(lastH('power')));
+  // tokens per euro: Σ tokens ÷ Σ cost of the wall power over the same 10 s (1-s view: the last 10 ticks; else each mean)
+  const price = lastSnap && lastSnap.energy && lastSnap.energy.settings ? lastSnap.energy.settings.price_eur_kwh : null;
+  const perEur = (tok, w) => price && w ? tok / (w * price / 3.6e6) / 1e6 : null;     // W·s -> €; Mio tokens
+  const effOf = (D, a, n) => { const w = D.wall || [], o = w.length - a.length;
+    return a.map((_, i) => { let t = 0, e = 0; for (let j = Math.max(0, i - n + 1); j <= i; j++) { const ww = w[j + o];
+      if (ww == null || a[j] == null) continue; t += a[j]; e += ww; } return e ? perEur(t, e) : null; }); };
+  const nWin = V.d === H ? 10 : 1;
+  const both = (V.d.decode || []).map((v, i) => v == null ? null : v + ((V.d.prefill || [])[i] || 0));
+  V.d.eff_out = effOf(V.d, V.d.decode || [], nWin); V.d.eff_all = effOf(V.d, both, nWin);
+  lineChart('c_eff', [{key: 'eff_out', color: '--s3', name: 'Output'}, {key: 'eff_all', color: '--s4', name: 'Output + Prompt neu', dash: true}], {unit: 'Mio Tok/€', digits: 2});
+  const e60 = (effOf(H, H.decode || [], 60)).at(-1);
+  $('c_eff_now').textContent = e60 ? `Ø 1 min ${fmt(e60, 2)} Mio/€ · ${fmt(1 / e60, 3)} €/Mio` : '';
+  $('lg_eff').innerHTML = lgItem('--s3', 'Output', fmt((V.d.eff_out || []).at(-1), 2)) + lgItem('--s4', 'Output + Prompt neu', fmt((V.d.eff_all || []).at(-1), 2), true);
+  // (minutes from before the utilisation was recorded: slots from their mean count)
+  const nSlots = lastSnap && lastSnap.batch ? lastSnap.batch.slots : null;
+  if (HD.slots_busy && nSlots) HD.slots_pct = HD.slots_busy.map((v, i) => (HD.slots_pct || [])[i] ?? (v == null ? null : 100 * v / nSlots));
+  const day = {d: HD, n: 1440, label: '-24 h'};
+  lineChart('c_day', [{key: 'active', color: '--s3', name: 'aktiv'}, {key: 'slots_pct', color: '--s1', name: 'Slots belegt'},
+    {key: 'gpu_util', color: '--s4', name: 'GPU-Last', dash: true}], {unit: '%', max: 100, data: day});
+  const dmean = k => { const a = (HD[k] || []).filter(v => v != null); return a.length ? a.reduce((x, y) => x + y, 0) / a.length : null; };
+  const span = (HD.active || []).filter(v => v != null).length / 60;
+  $('c_day_now').textContent = span ? `Ø ${span >= 23.5 ? '24 h' : span < 1 ? 'seit ' + fmt(span * 60) + ' min' : 'seit ' + fmt(span, 1) + ' h'}: ${fmt(dmean('active'))} % aktiv · ${fmt(dmean('slots_pct'))} % Slots · ${fmt(dmean('decode'))} tok/s` : '';
+  $('lg_day').innerHTML = lgItem('--s3', 'aktiv', null) + lgItem('--s1', 'Slots belegt', null) + lgItem('--s4', 'GPU-Last', null, true);
   lineChart('c_cpu', [{key: 'cpu', color: '--s1'}], {unit: '%', max: 100});
   $('c_cpu_now').textContent = `jetzt ${fmt(lastH('cpu'))} %`;
   lineChart('c_util', multi ? gi.map(i => ({key: `gpu${i}_util`, color: gcol(i), name: 'GPU ' + i})) : [{key: 'gpu_util', color: '--s1'}], {unit: '%', max: 100});
@@ -1730,6 +1767,7 @@ function safeRender(d) {
 async function boot() {
   try { const h = await (await fetch('api/history')).json(); pushHist(h); } catch (e) {}
   if (rng !== '10m') setRange(rng);
+  loadDay();
   if (ONCE) { const d = await (await fetch('api/snapshot')).json(); safeRender(d); drawAll(); return; }
   const es = new EventSource('api/stream');
   let n = 0;
