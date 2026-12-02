@@ -23,12 +23,17 @@ Subcommands (each writes one JSON with --out and prints '==> ... INFO|PASS|FAIL'
           BDROP, errors) for a byte range
   summary the window's markdown table from <dir>/<arm>/*.json (+ compare_replies results the window wrote)
   plan    what s1/s2/s3/ident send (no network); every scenario also takes --dry-run
+s2 capture hooks (window-p0.sh, phase P0: nsys around the read): --hook-alone CMD runs when the streams' alone window
+starts, --hook-read CMD when the overlapped read is sent (each: CMD split like a shell line + the event name 'alone' /
+'read' as the last argument, started in the background; before the read s2 waits up to --hook-alone-wait s for the alone
+hook to finish, so the two captures never overlap); after the streams end (also on an error) s2 waits up to --hook-wait s for them (an nsys stop writes its report there) and records their exit codes in "hooks".
+--decoders N sets the number of answer streams (window-p0.sh: 4 and 8).
 Decode tokens come from the server's /metrics (each slot's 'generated', polled every --poll s), counted only for the
 answer streams' slots (their prompts are padded into STREAM_BAND) and divided by the stream-seconds actually decoding;
 without /metrics the stream characters / 4 stand in (marked '~').  "reads at once" from /metrics is indicative only.
 On a timeout (SIGINT) every scenario writes what it has with "partial".
 """
-import argparse, hashlib, json, os, random, re, statistics, sys, threading, time, urllib.parse, urllib.request
+import argparse, hashlib, json, os, random, re, shlex, statistics, subprocess, sys, threading, time, urllib.parse, urllib.request
 from pathlib import Path
 
 VOCAB = ("harbor lantern meadow copper orbit pillow quartz saddle timber velvet walnut anchor basket candle dragon "
@@ -431,11 +436,64 @@ def s1_medians(reps):
 def plan_s2(a):
     return [f"s2: solo cold ~{a.read_tok} read (max_tokens 8){'' if a.solo else ' (skipped)'}; {a.decoders} greedy streams "
             f"(prompts padded to ~330 tok, max_tokens {a.decode_tokens}), {a.alone} s alone; a cold ~{a.read_tok} read beside "
-            f"them, +{a.mid_delay} s a cold short question (max_tokens 36); {a.tail} s tail; streams stopped"]
+            f"them, +{a.mid_delay} s a cold short question (max_tokens 36); {a.tail} s tail; streams stopped"
+            + (f"; hooks: alone '{a.hook_alone} alone', read '{a.hook_read} read' (the read waits up to {a.hook_alone_wait:.0f} s "
+               f"for the alone hook; all waited up to {a.hook_wait:.0f} s)"
+               if a.hook_alone or a.hook_read else "")]
+
+
+def hook_fire(cmd, event, procs, out, logbase):
+    """s2 capture hook: `cmd` (shell-like split, no shell) + event, in the background; its output to <logbase>.hook-<event>.log."""
+    if not cmd:
+        return
+    logp = f"{logbase}.hook-{event}.log" if logbase else os.devnull
+    try:
+        lf = open(logp, "ab")
+        p = subprocess.Popen(shlex.split(cmd) + [event], stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT)
+        lf.close()
+        procs.append((event, p, time.time()))
+        out.setdefault("hooks", {})[event] = {"t_fire": round(time.time(), 3), "pid": p.pid, "cmd": cmd, "log": logp}
+        say(f"  [hook] {event}: started pid {p.pid}")
+    except OSError as e:
+        out.setdefault("hooks", {})[event] = {"t_fire": round(time.time(), 3), "err": str(e)[:200]}
+        say(f"==> s2 hook {event}: {e} WARN")
+
+
+def hook_settle(procs, event, out, limit):
+    """Before the next hook: wait (at most `limit` s) for the `event` hook (its nsys stop / report write), so two captures
+    of one session never overlap and the report import's CPU burst is over before the read; the wait goes into the JSON."""
+    for ev, p, _ in procs:
+        if ev != event:
+            continue
+        t0 = time.time()
+        try:
+            rc = p.wait(timeout=max(0.1, limit))
+        except subprocess.TimeoutExpired:
+            rc = None
+        w = round(time.time() - t0, 2)
+        out["hooks"][event].update(rc=rc, t_done=round(time.time(), 3), waited_before_next=w)
+        say(f"==> s2 hook {event}: {'exit ' + str(rc) if rc is not None else 'still running'} after a {w} s wait before the "
+            f"next hook {'INFO' if rc == 0 else 'WARN'}")
+
+
+def hooks_wait(procs, out, limit):
+    """Wait (at most `limit` s in all) for the hooks started by hook_fire; their exit codes into out["hooks"]."""
+    t_end = time.time() + max(0.0, limit)
+    for event, p, _ in procs:
+        if p.returncode is not None and "rc" in out["hooks"][event]:
+            continue                                   # already waited for (hook_settle)
+        try:
+            rc = p.wait(timeout=max(0.1, t_end - time.time()))
+        except subprocess.TimeoutExpired:
+            rc = None
+        out["hooks"][event].update(rc=rc, t_done=round(time.time(), 3))
+        say(f"==> s2 hook {event}: {'exit ' + str(rc) if rc is not None else 'still running after the wait'} "
+            f"{'INFO' if rc == 0 else 'WARN'}")
 
 
 def s2(a, m, out):
     k = f"{a.run_id}/s2"
+    procs = []
     if a.solo:
         r = request(a.url, body(m, convo(k + "/solo", a.read_tok) + [ASK], 8))
         out["solo"] = slim(r) | {"tps": tps(r)}
@@ -447,10 +505,15 @@ def s2(a, m, out):
             ok = st.start()
             out["streams_ok"] = ok
             time.sleep(3)
-            a0 = time.time(); time.sleep(a.alone); a1 = time.time()
+            a0 = time.time()
+            hook_fire(a.hook_alone, "alone", procs, out, a.out)
+            time.sleep(a.alone); a1 = time.time()
             alone, src, ex_a = dec_rate(P, st, a0, a1, a.decoders)
-            out.update(src=src, dec_alone=alone, dec_alone_x=ex_a)
+            out.update(src=src, dec_alone=alone, dec_alone_x=ex_a, t_alone=[round(a0, 3), round(a1, 3)])
+            if a.hook_read:
+                hook_settle(procs, "alone", out, a.hook_alone_wait)
             lm = LogMark(a)
+            hook_fire(a.hook_read, "read", procs, out, a.out)
             rt, rb = run_bg(request, a.url, body(m, convo(k + "/read", a.read_tok) + [ASK], 8))
             time.sleep(a.mid_delay)
             sr = request(a.url, body(m, [{"role": "user", "content": f"[{k}/short] {SHORTQ[0]} Answer in about 30 words."}], 36))
@@ -463,6 +526,8 @@ def s2(a, m, out):
         finally:
             st.end()
             out["streams"] = st.summary()
+            if procs:                                  # also on an exception / timeout: an nsys stop writes its report there
+                hooks_wait(procs, out, a.hook_wait)
         during, _, ex_d = dec_rate(P, st, b0, b1, a.decoders)
         after, _, ex_f = dec_rate(P, st, b1, c1, a.decoders)
         out.update(dec_during=during, dec_during_x=ex_d, dec_after=after, dec_after_x=ex_f,
@@ -825,6 +890,11 @@ def main():
     ap.add_argument("--tail", type=float, default=3.0)
     ap.add_argument("--gap", type=float, default=3.0)
     ap.add_argument("--no-solo", dest="solo", action="store_false")
+    ap.add_argument("--hook-alone", default="", help="s2: command run (background) when the streams' alone window starts")
+    ap.add_argument("--hook-read", default="", help="s2: command run (background) when the overlapped read is sent")
+    ap.add_argument("--hook-wait", type=float, default=240.0, help="s2: seconds to wait for the hooks after the streams end")
+    ap.add_argument("--hook-alone-wait", type=float, default=120.0,
+                    help="s2: seconds to wait for the alone hook to finish before the read (and its hook) start")
     ap.add_argument("--dir", default="")
     ap.add_argument("--arms", default="")
     ap.add_argument("--base", default="PROD")
