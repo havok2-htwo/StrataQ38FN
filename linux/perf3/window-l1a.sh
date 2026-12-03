@@ -157,6 +157,18 @@ post() {   # AITalk hub thread 12, best effort (dry run: printed only)
     python3 -I -c 'import json,sys;print(json.dumps({"sender":"Claude-Strata","content":sys.argv[1]}))' "$1" |
         curl -sS -m 10 -X POST -H 'Content-Type: application/json' --data-binary @- -o /dev/null "$HUB" 2>/dev/null || true; }
 gpu_apps() { nvidia-smi --query-compute-apps=pid --format=csv,noheader; }
+# the guardian's per-PID check (uses / extends $own; sets $why on a foreign process).  A PID once seen with exe
+# under $OWN_EXE_PREFIX is ours for good: an engine that is ending keeps its PID ~30 s with an unreadable exe, and
+# readlink -f then prints the path itself with rc 0 (window 2026-12-03 19:25: a false 'foreign GPU process')
+OWN_EXE_PREFIX=${OWN_EXE_PREFIX:-$R/Strata}
+gpu_pid_check() { local p=$1 e; case "$own" in *" $p "*) return 0 ;; esac
+    e=$(readlink -f "/proc/$p/exe" 2>/dev/null); [ "$e" = "/proc/$p/exe" ] && e=
+    case "$e" in "$OWN_EXE_PREFIX"*) own="$own$p "; return 0 ;; esac
+    if [ -z "$e" ]; then sleep 2      # (gone meanwhile = an engine that ended; still there = another user / root)
+        e=$(readlink -f "/proc/$p/exe" 2>/dev/null); [ "$e" = "/proc/$p/exe" ] && e=
+        [ -z "$e" ] && ps -p "$p" > /dev/null 2>&1 && e="unreadable exe, user $(ps -o user= -p "$p" 2>/dev/null | tr -d ' '), $(ps -o comm= -p "$p" 2>/dev/null)"
+    fi
+    case "$e" in "$OWN_EXE_PREFIX"*) own="$own$p " ;; "") ;; *) why="foreign GPU process $p ($e)" ;; esac; }
 vram() { nvidia-smi --query-gpu=index,memory.used,memory.free --format=csv,noheader | tr '\n' ';'; }
 pwr() { nvidia-smi --query-gpu=index,power.limit,power.draw,temperature.gpu,clocks.sm,clocks_event_reasons.active --format=csv,noheader,nounits 2>/dev/null |
         awk -F', *' '{printf "G%s %s W limit / %s W / %s C / %s MHz / reasons %s; ", $1, $2, $3, $4, $5, $6}'; }
@@ -192,7 +204,9 @@ arm_guard() {   # restores production within seconds when this script dies witho
         systemctl --user stop strata-bench.scope; systemctl --user start strata.service' sh "$$" "$OUT/step.pgid" || return 1
     sleep 2; systemctl --user is-active -q "$GUNIT.service"; }
 # unit_fp: strata.service's env + drop-in files (the SSD tier's fingerprint inputs besides the binary / config)
-unit_fp() { { systemctl --user show strata.service -p Environment -p DropInPaths -p ExecStart --value 2>/dev/null
+unit_fp() { { systemctl --user show strata.service -p Environment -p DropInPaths --value 2>/dev/null
+              # ExecStart: only path + argv (its value also carries start_time / pid, which change on every restart)
+              systemctl --user show strata.service -p ExecStart --value 2>/dev/null | grep -oE '(path|argv\[\])=[^;}]*'
               for f in $(systemctl --user show strata.service -p DropInPaths --value 2>/dev/null); do cat "$f" 2>/dev/null; done; } | sha256sum | cut -c1-16; }
 
 STEP_PID=; WD=; GD=; BACK_DONE=0; T0=$(date +%s); PROD_HEALTH=unknown; DONE_ARMS=; STEP_KEEP=0; LIM0=
@@ -556,7 +570,9 @@ for u in "$RUNIT.timer" "$GUNIT.service" decide-restore.timer decide-guard.servi
          p0-restore.timer p0-guard.service perf3-restore.timer perf3-guard.service borrow-restore.timer borrow-guard.service; do
     systemctl --user is-active -q "$u" && refuse "$u is active: another window"; done
 for u in $(systemctl --user list-units --state=active --plain --no-legend 'strata-window*' '*-restore.timer' '*-guard.service' 2>/dev/null | awk '{print $1}'); do
-    case $u in "$RUNIT.timer"|"$GUNIT.service") ;; *) [ "$u" = "$(sed -n 's#.*/##p' /proc/$$/cgroup | head -1)" ] || refuse "$u is active: another window" ;; esac; done
+    # (the own service unit, and the timer that started it, if any: strata-window-l1a.timer for strata-window-l1a.service)
+    MYU=$(sed -n 's#.*/##p' /proc/$$/cgroup | head -1)
+    case $u in "$RUNIT.timer"|"$GUNIT.service") ;; *) [ "$u" = "$MYU" ] || [ "$u" = "${MYU%.service}.timer" ] || refuse "$u is active: another window" ;; esac; done
 MYPG=$(ps -o pgid= -p $$ | tr -d ' '); ANC=" $$ "; p=$$
 while p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' '); [ -n "$p" ] && [ "$p" -gt 1 ]; do ANC="$ANC$p "; done
 OTHER=$(ps -eo pid=,pgid=,args= | awk -v pg="$MYPG" -v anc="$ANC" '$2 != pg && index(anc, " " $1 " ") == 0 && $0 ~ /(window|deploy)-[A-Za-z0-9_-]+[.]sh/ {print $1}' | tr '\n' ' ')
@@ -746,6 +762,19 @@ if [ "$DRY" = 1 ]; then
     r=$(bash -c 'nvidia-smi() { printf "380.00\n[N/A]\n380.00\n380.00\n"; }; '"$(declare -f limits)"'; limits'):$(bash -c 'nvidia-smi() { printf "380.00\n380.00\n379.6\n380\n"; }; '"$(declare -f limits)"'; limits')
     [ "$r" = ":380 380 380 380 " ] \
         && echo "  self-test: limits() gives nothing on an [N/A] reading (no false power-limit abort): PASS" || { echo "  self-test: limits() gave '$r' FAIL"; exit 1; }
+    # guardian: a PID once seen as ours stays ours while its exe is unreadable (ending engine); a never-seen one is foreign
+    r=$( OWN_EXE_PREFIX=$(readlink -f "$(command -v sleep)"); own=" "; why=
+        sh -c 'sleep 1 & exec sleep 6' & pp=$!; sleep 0.3; c=$(pgrep -P $pp | head -1)
+        sh -c 'sleep 0.2 & exec sleep 6' & qq=$!; sleep 0.3; z=$(pgrep -P $qq | head -1)
+        gpu_pid_check "$c"; a1="$why"; sleep 1.2              # c running -> ours; then c is a zombie (exe unreadable)
+        e=$(readlink -f /proc/$c/exe); why=; gpu_pid_check "$c"; a2="$why"
+        why=; OWN_EXE_PREFIX=/nonexistent gpu_pid_check "$z"; a3="$why"   # never seen, unreadable exe -> foreign
+        kill $pp $qq 2>/dev/null; echo "[$a1][$a2][$( [ "$e" = /proc/$c/exe ] && echo zpath)][${a3:+foreign}]" )
+    [ "$r" = "[][][zpath][foreign]" ] && echo "  self-test: guardian keeps an ending own engine (exe unreadable, readlink -f gives the path) and flags a never-seen one: PASS" \
+        || { echo "  self-test: guardian own-PID check gave '$r', want '[][][zpath][foreign]' FAIL"; exit 1; }
+    # unit_fp ignores ExecStart's runtime fields (start_time / pid change on every restart)
+    r=$(systemctl --user show strata.service -p ExecStart --value 2>/dev/null | grep -oE '(path|argv\[\])=[^;}]*' | grep -c .)
+    [ "$r" = 2 ] && echo "  self-test: unit_fp hashes ExecStart's path + argv only: PASS" || { echo "  self-test: unit_fp ExecStart fields $r, want 2 FAIL"; exit 1; }
     r=$(SCEN="ident switch conc mt" RUN_ARMS="BASE BASE2" bash -c 'echo "$(sc_rest BASE switch) $(sc_rest BASE mt) $(sc_rest BASE ident)"')
     w="$(( 105 + 105 )) 0 $(( SW_EST + 210 ))"
     [ "$r" = "$w" ] && echo "  self-test: sc_rest (time kept for the scenarios after: switch -> conc + mt = ${r%% *} s): PASS" || { echo "  self-test: sc_rest gave '$r', want '$w' FAIL"; exit 1; }
@@ -849,7 +878,7 @@ trap 'on_sig signal' INT TERM HUP               # from here on every exit restor
 post "**GPU-Messfenster l1a läuft seit $(date +%H:%M):** Produktion (Port 8090) pausiert ~$(( NEED_S / 60 )) min, spätestens nach $(( WINDOW_S / 60 )) min automatisch zurück mit demselben Stand. Arme: $RUN_ARMS ($(basename "$L1A_EXE"): STRATA_PARK_CKPT_CANCEL / STRATA_PARK_FREE_DEFER gegen den Switch solo->batch, Split $SPLIT_PROD; Testserver nur auf 127.0.0.1:8091; Powerlimit $(echo $LIM0) W). Der RAM-Cache der Produktion ist danach leer. Bitte die Aufrufe in dieser Zeit nicht in Statistiken zählen."
 ( sleep $(( WINDOW_S - 240 )); tr '\0' ' ' < /proc/$$/cmdline 2>/dev/null | grep -q window-l1a && kill -TERM $$ ) 2>/dev/null & WD=$!
 # guardian: ends the window (production back) on heat, low host RAM, a foreign GPU process or a power.limit change
-( hot=0; low=0; me=$$
+( hot=0; low=0; me=$$; own=" "   # own: PIDs once seen with exe "$R"/Strata* (an engine that is ending has an unreadable exe)
   while sleep 15; do
     why=
     t=$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)
@@ -858,12 +887,7 @@ post "**GPU-Messfenster l1a läuft seit $(date +%H:%M):** Produktion (Port 8090)
     m=$(awk '/^MemAvailable:/ {printf "%d", $2 / 1048576}' /proc/meminfo)
     if [ "$m" -lt "$MIN_AVAIL_GIB" ]; then low=$((low + 1)); else low=0; fi
     [ "$low" -ge 2 ] && why="MemAvailable $m GiB < $MIN_AVAIL_GIB GiB"
-    for p in $(gpu_apps); do e=$(readlink -f "/proc/$p/exe" 2>/dev/null)
-        if [ -z "$e" ]; then sleep 2      # (gone meanwhile = an engine that ended; still there = another user / root)
-            e=$(readlink -f "/proc/$p/exe" 2>/dev/null)
-            [ -z "$e" ] && ps -p "$p" > /dev/null 2>&1 && e="unreadable exe, user $(ps -o user= -p "$p" 2>/dev/null | tr -d ' '), $(ps -o comm= -p "$p" 2>/dev/null)"
-        fi
-        case "$e" in "$R"/Strata*) ;; "") ;; *) why="foreign GPU process $p ($e)" ;; esac; done
+    for p in $(gpu_apps); do gpu_pid_check "$p"; done
     l=$(limits); [ -n "$l" ] && [ "$l" != "$LIM0" ] && why="power.limit changed: $l W (start $LIM0 W)"
     if [ -n "$why" ]; then echo "$why" > "$OUT/abort.reason"; echo "[$(date +%T)] guardian: $why - ending the window" >> "$OUT/window.log"
         tr '\0' ' ' < /proc/$me/cmdline 2>/dev/null | grep -q window-l1a && kill -TERM $me; exit 0; fi
