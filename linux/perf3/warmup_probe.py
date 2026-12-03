@@ -54,6 +54,8 @@ def main():
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--ctx", default="7000", help="filler words in the first user message; several: 7500,11000,14500")
     ap.add_argument("--answer", type=int, default=2500, help="max_tokens of the thinking answer")
+    ap.add_argument("--follow-thinking", action="store_true",
+                    help="warm-up and follow-up keep thinking on, like the answer (a client that does not toggle)")
     ap.add_argument("--allow-production", action="store_true",
                     help="allow port 8090 (only with the owner's explicit OK; light load: one request at a time)")
     a = ap.parse_args()
@@ -72,8 +74,9 @@ def main():
             hist = msgs + [{"role": "assistant", "content": ans["content"]}]   # the thoughts are dropped
             warm = None
             if variant == "B":
-                warm = call(a.url, hist, 1, False)
-            follow = call(a.url, hist + [{"role": "user", "content": "Danke! Fasse es in einem Satz zusammen."}], 40, False)
+                warm = call(a.url, hist, 1, a.follow_thinking)
+            follow = call(a.url, hist + [{"role": "user", "content": "Danke! Fasse es in einem Satz zusammen."}],
+                          400 if a.follow_thinking else 40, a.follow_thinking)
             p, c = tokens(follow["usage"])
             row = {"ctx": ctx, "valid": len(ans["content"]) > 200, "rep": rep, "variant": variant, "answer_tokens": (ans["usage"] or {}).get("completion_tokens"),
                    "answer_chars": len(ans["content"]), "reasoning_chars": len(ans["reasoning"]),
