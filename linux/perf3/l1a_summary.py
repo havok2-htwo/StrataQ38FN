@@ -594,11 +594,13 @@ def summary(d, arms, base, tag, min_band=0.02, out=print, planned=None, sizes_re
     # load
     M = {x: load_metrics(d, tag, x) for x in arms}
     names = [n for n, _, _ in M[arms[0]]] if arms else []
+    def okv(v):   # a load value usable in a ratio: finite and > 0 (bench_concurrency may write NaN for a missing sample)
+        return v is not None and isinstance(v, (int, float)) and math.isfinite(v) and v > 0
     band = []
     for i in range(len(names)):
         b, r2 = (M.get(base) or [(None, None, None)] * len(names))[i][1], (M.get(rep_run) or [(None, None, None)] * len(names))[i][1] if rep_run else None
         # (a repeat value <= 0 - an errored load run - is no drift band: missing, not a 100 % band)
-        band.append(max(abs(r2 / b - 1), BAND_MIN.get(names[i], min_band)) if rep_run and b and r2 is not None and r2 > 0 else None)
+        band.append(max(abs(r2 / b - 1), BAND_MIN.get(names[i], min_band)) if rep_run and okv(b) and okv(r2) else None)
     L += ["## Load (bench_concurrency levels 1,2,4,8,12 x 2 rounds, 512 tokens; bench_multiturn 16 x 3, --doc 8000; greedy)", "",
           f"ratio = arm / {base}; band = max(|{rep} / {base} - 1|, {min_band}; conc TTFT p95 @12: "
           f"{BAND_MIN['conc TTFT p95 @12 s']}); + / - = better / worse outside the band", "",
@@ -609,7 +611,7 @@ def summary(d, arms, base, tag, min_band=0.02, out=print, planned=None, sizes_re
         for x in arms:
             v, b = M[x][i][1], (M.get(base) or [(None, None, None)] * len(names))[i][1]
             c = f(v, 2 if " s" in nm else 1)
-            if x != base and v is not None and b:
+            if x != base and okv(v) and okv(b):
                 q = v / b
                 mk = ""
                 if band[i] is not None and abs(q - 1) > band[i]:
@@ -799,8 +801,8 @@ def summary(d, arms, base, tag, min_band=0.02, out=print, planned=None, sizes_re
         lw = []
         for i, nm in enumerate(names):
             v, b, hi = M[x][i][1], M[base][i][1] if base in M else None, M[x][i][2]
-            if v is None or not b:
-                miss.append(f"load {nm}: no data ({x} {f(v, 2)}, {base} {f(b, 2)})")
+            if not okv(v) or not okv(b):
+                miss.append(f"load {nm}: no valid data ({x} {f(v, 2)}, {base} {f(b, 2)}; finite and > 0 needed)")
                 continue
             q = v / b
             if band[i] is None and rep and rep not in miss_ref:
