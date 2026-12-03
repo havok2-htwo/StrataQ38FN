@@ -33,15 +33,23 @@
 #         identity: per conversation a continuation of the switched chain + a fork follow-up ~11; it starts when half of
 #         its estimate fits and stops itself (rc 0) at its deadline; a size starts only when warm-up + 12 switches fit;
 #         after the switch block of SW_PC_SIZES (64K 128K) the pause continuation (SW_PC_REPS 3 per pause of SW_PC_PAUSES
-#         0.2 1.0 s): a completed solo turn, the pause, the next turn of the same conversation - its start takes the
-#         capture the turn left with due=false at age ~ the pause (the !due age classes 100-450 / > 600 ms; the switch
-#         hits < 50 ms); T2 TTFT, take, age_ms, blocking waits per pair
+#         0.1 0.2 1.0 s, 0.1 s: Fable / Gemini #23058 / #23059): a completed solo turn, the pause, the next turn of the
+#         same conversation - its start takes the capture the turn left with due=false at age ~ the pause (the !due age
+#         classes 50-100 / 100-450 / > 600 ms; the switch hits < 50 ms); T2 TTFT, take, age_ms, blocking waits per pair.
+#         A switch is valid only when B delivered a text delta and A still streamed at B's first text (#23057).
+#   BASE gate (Fable-5.2 #23058; BASE_GATE=1, the default): right after the BASE arm, l1a_summary.py --base-gate checks
+#         that BASE's switch block shows the term: 128K (BASE_GATE_CW_SIZE) switch-window cancel_wait p50 >= 100 ms
+#         (BASE_GATE_CW_MIN_MS), >= 12 (BASE_GATE_MIN_N) valid switches with a switch-window cancel line at every size
+#         >= 64K, switch-window age_ms p50 < 50 ms (BASE_GATE_AGE_MAX_MS; 0 = off).  If not, the window stops measuring
+#         (CANCEL / BASE2 skipped), logs and posts 'BASE gate failed: <why>' and restores production at once through the
+#         normal path (EXIT trap -> back -> health check -> summary).  A gate check that errors counts as failed.
 #   conc  bench_concurrency --temperature 0 --levels 1,2,4,8,12 --rounds 2 --max-tok 512 --prompt-tok 100 ~1.7
 #         (label <tag>-<arm>-conc; compare_replies vs BASE at every level and c=1)
 #   mt    bench_multiturn --users 16 --turns 3 --doc 8000 --temperature 0 ~1.7 (label <tag>-<arm>-mt)
-#   [BASE without a BASE2 arm: ident2 ~0.3 at the end]; stop + englog ~0.7.  Every scenario is skipped (logged) when the arm's cap (ARM_CAP,
+#   [BASE without a BASE2 arm: ident2 ~0.3 at the end]; stop + englog ~0.7.  Decision: l1a_summary.py summary; a BASE /
+#   BASE2 drift band above MAX_BAND (default 0.10 = 10 %) in any decision metric -> INCONCLUSIVE (reference too noisy).  Every scenario is skipped (logged) when the arm's cap (ARM_CAP,
 #   cut to the window) no longer holds its expected time.
-# Default ~70 min of arms + ~3 min production stop / restart (the plan may use at most PLAN_MAX_PCT 75 % of WINDOW_S: a
+# Default ~68 min of arms (~71 min outage, 72 % of WINDOW_S) + ~3 min production stop / restart (the plan may use at most PLAN_MAX_PCT 75 % of WINDOW_S: a
 # real run refuses a larger plan, the dry run reports it); WINDOW_S (default 6000 s = 100 min, counted from
 # production's stop): an arm that no longer fits is skipped (logged), at WINDOW_S - 4 min a watchdog ends the window,
 # production comes back.  A guardian ends the window early (production back) on: a GPU above MAX_TEMP_C for HOT_S s,
@@ -73,7 +81,8 @@
 #   (needs the user's GPU-window approval; coordinate with the docs/bench session first)
 #   env: L1A_BUILD, ARMS, SCEN, PROD_SCEN, WINDOW_S, ARM_CAP, POWER_WANT (380 | any), LATEST_END (HH:MM | none), SW_SIZES, SW_CONVS,
 #        SW_REPS, SW_A_TOK, SW_B_TOK, SW_B_AFTER, SW_PAUSE, SW_PC_SIZES, SW_PC_PAUSES, SW_PC_REPS, SW_PC_TOKENS, PLAN_MAX_PCT,
-#        MIN_AVAIL_GIB, MAX_TEMP_C, HOT_S, SRV
+#        MIN_AVAIL_GIB, MAX_TEMP_C, HOT_S, SRV, BASE_GATE (1 | 0), BASE_GATE_CW_SIZE, BASE_GATE_CW_MIN_MS, BASE_GATE_MIN_N,
+#        BASE_GATE_AGE_MAX_MS, MAX_BAND
 #   results: linux/results/l1a-window-<timestamp>/ (window.log, summary.md (validity, switch tables, engine-log totals,
 #            load table + drift band, identity, decision lines), sweep.jsonl, multiturn.jsonl,
 #            <arm>/{config.json,arm.json,gate.json,power.csv,power-load.csv,marks.txt,ident.json,switch.json,engine.log,...})
@@ -124,9 +133,13 @@ SCEN=${SCEN:-ident switch conc mt}                           # per arm, in this 
 PROD_SCEN=${PROD_SCEN:-ident conc}
 SW_SIZES=${SW_SIZES:-64000,128000,160000,32000}; SW_CONVS=${SW_CONVS:-2}; SW_REPS=${SW_REPS:-20}
 SW_A_TOK=${SW_A_TOK:-400}; SW_B_TOK=${SW_B_TOK:-32}; SW_B_AFTER=${SW_B_AFTER:-0.5}; SW_PAUSE=${SW_PAUSE:-2.0}
-SW_PC_SIZES=${SW_PC_SIZES-64000,128000}; SW_PC_PAUSES=${SW_PC_PAUSES:-0.2,1.0}; SW_PC_REPS=${SW_PC_REPS:-3}; SW_PC_TOKENS=${SW_PC_TOKENS:-64}
+SW_PC_SIZES=${SW_PC_SIZES-64000,128000}; SW_PC_PAUSES=${SW_PC_PAUSES:-0.1,0.2,1.0}; SW_PC_REPS=${SW_PC_REPS:-3}; SW_PC_TOKENS=${SW_PC_TOKENS:-64}
 SW_ARGS="--sizes $SW_SIZES --convs $SW_CONVS --reps $SW_REPS --a-tokens $SW_A_TOK --b-tokens $SW_B_TOK --b-after $SW_B_AFTER --pause $SW_PAUSE --pc-sizes=$SW_PC_SIZES --pc-pauses $SW_PC_PAUSES --pc-reps $SW_PC_REPS --pc-tokens $SW_PC_TOKENS"
 PLAN_MAX_PCT=${PLAN_MAX_PCT:-75}                             # the plan (arms + stop/restart) may use at most this % of WINDOW_S
+# the early abort gate after BASE (l1a_summary.py --base-gate; see the header) and the drift band cap of the decision
+BASE_GATE=${BASE_GATE:-1}; BASE_GATE_CW_SIZE=${BASE_GATE_CW_SIZE:-128000}; BASE_GATE_CW_MIN_MS=${BASE_GATE_CW_MIN_MS:-100}
+BASE_GATE_MIN_N=${BASE_GATE_MIN_N:-12}; BASE_GATE_AGE_MAX_MS=${BASE_GATE_AGE_MAX_MS:-50}; MAX_BAND=${MAX_BAND:-0.10}
+GATE_ARGS="--gate-cw-size $BASE_GATE_CW_SIZE --gate-cw-min-ms $BASE_GATE_CW_MIN_MS --gate-min-n $BASE_GATE_MIN_N --gate-age-max-ms $BASE_GATE_AGE_MAX_MS"
 SMIQ=index,power.limit,power.draw,temperature.gpu,clocks.sm,memory.used,memory.free,utilization.gpu,clocks_event_reasons.active
 STAMP=$(date +%Y%m%d-%H%M%S); TAG=l1aw$(date +%m%d%H%M)      # TAG: prompt key (same for every arm) and label prefix
 if [ "$DRY" = 1 ]; then mkdir -p "$L/results/l1a-dryrun"; OUT=$(mktemp -d "$L/results/l1a-dryrun/dry.XXXXXX"); else OUT=$L/results/l1a-window-$STAMP; fi
@@ -214,8 +227,8 @@ final() {
         return 0; fi
     back
     summarize
-    local v; v=$( { grep -E '\[prod\] ==>' "$OUT/window.log"; grep -E '^==> (decide|identity [A-Z0-9]+ vs|identity self-check)|^==> validity .*INVALID' "$OUT/summary.md"
-                    grep -E 'step [^ ]+: (SKIP|TIMEOUT)|did not load|POWER LIMIT|guardian:' "$OUT/window.log"; } 2>/dev/null |
+    local v; v=$( { grep -E '\[prod\] ==>' "$OUT/window.log"; grep -E '^==> (decide|drift band|identity [A-Z0-9]+ vs|identity self-check)|^==> validity .*INVALID' "$OUT/summary.md"
+                    grep -E 'step [^ ]+: (SKIP|TIMEOUT)|did not load|POWER LIMIT|guardian:|BASE gate failed' "$OUT/window.log"; } 2>/dev/null |
                   sed 's/^\[[0-9:]*\] *//' | cut -c1-220 | head -30)
     post "**GPU-Messfenster l1a (Switch solo->batch: STRATA_PARK_CKPT_CANCEL / STRATA_PARK_FREE_DEFER auf $(basename "$L1A_EXE")) beendet ($(date +%H:%M)), Produktion: $(systemctl --user is-active strata.service), Health: $PROD_HEALTH.** Ergebnisse: $OUT/summary.md
 \`\`\`
@@ -449,12 +462,31 @@ summarize() { local a
         echo $? > "$OUT/$a/conc-ident.rc"
         "$PY" -I "$L/compare_replies.py" "$OUT/sweep.requests.jsonl" "$TAG-BASE-conc" "$TAG-$a-conc" --users 1 > "$OUT/$a/conc-ident-c1.txt" 2>&1
         echo $? > "$OUT/$a/conc-ident-c1.rc"; done
-    "$PY" -I -B "$SUM" summary --dir "$OUT" --arms "$DONE_ARMS" --base BASE --tag "$TAG" > "$OUT/summary.md" 2>&1 \
+    # --planned: the arms this window planned; --arms: the ones that ran.  A planned BASE2 the window did not reach
+    # (an abort after CANCEL) makes the decision INCONCLUSIVE instead of rating CANCEL against BASE alone
+    "$PY" -I -B "$SUM" summary --dir "$OUT" --arms "$DONE_ARMS" --planned "$RUN_ARMS" --max-band "$MAX_BAND" \
+        --sizes "$(case " $SCEN " in *" switch "*) echo "$SW_SIZES" ;; esac)" --base BASE --tag "$TAG" > "$OUT/summary.md" 2>&1 \
         || log "l1a_summary failed (see $OUT/summary.md)"
     { echo; echo "Limits of this window: each arm starts a fresh test server with an empty tier dir; the switch scenario warms only its own conversations, so the cache is far from production's RAM floor (fits decisions differ); switch A / B replies depend on when B joins (INFO); PROD (if run) has no l1a log lines."; } >> "$OUT/summary.md"
     tee -a "$OUT/window.log" < "$OUT/summary.md" > /dev/null
-    grep -E '^==> (decide|identity|validity)' "$OUT/summary.md" | sed 's/^/    /' | tee -a "$OUT/window.log"
+    grep -E '^==> (decide|drift band|identity|validity)' "$OUT/summary.md" | sed 's/^/    /' | tee -a "$OUT/window.log"
     log "summary: $OUT/summary.md"; }
+
+# base_gate_check: after BASE (Fable-5.2 #23058) - does BASE's switch block show the term?  0 = go on; 1 = stop measuring
+# (the caller breaks the arm loop; exit -> EXIT trap -> final -> back: the normal restore path, then the summary, whose
+# not-run arms make every decision INCONCLUSIVE).  An erroring check counts as failed (fail closed: production back).
+base_gate_check() { local out rc why
+    if [ "$BASE_GATE" != 1 ] || ! inl switch "$SCEN"; then log "BASE gate: off (BASE_GATE=$BASE_GATE, SCEN $SCEN)"; return 0; fi
+    out=$(timeout 120 "$PY" -I -B "$SUM" --base-gate "$OUT/BASE" $GATE_ARGS 2>&1); rc=$?
+    echo "$out" > "$OUT/base-gate.txt"
+    log "    [gate] $(echo "$out" | grep -a '^==> BASE gate' | head -1 | cut -c1-700)"
+    [ $rc = 0 ] && return 0
+    why=$(echo "$out" | sed -n 's/^why: //p' | head -1)
+    { [ $rc = 1 ] && [ -n "$why" ]; } || why="gate check error (rc $rc): $(echo "$out" | tail -1 | cut -c1-200)"
+    echo "BASE gate failed: $why" > "$OUT/abort.reason"
+    log "BASE gate failed: $why - stopping the measurement now ($(echo " $RUN_ARMS " | sed 's/ BASE / /; s/^ *//; s/ *$//') not run); production comes back through the normal restore path"
+    post "BASE gate failed: $why - GPU-Messfenster l1a bricht nach BASE ab (die Arme danach entfallen), Produktion startet jetzt wieder."
+    return 1; }
 
 # ---- prep (no GPU; production keeps serving) ------------------------------------------------------------------------------
 CONFLICT=
@@ -509,6 +541,13 @@ for f in "$L/bench_concurrency.py" "$L/bench_multiturn.py" "$L/compare_replies.p
 SW_EST=$("$PY" -I -B "$SWB" --estimate $SW_ARGS) || { echo "SW_* parameters rejected by $SWB: $SW_ARGS"; exit 1; }
 [ "$SW_REPS" -ge 20 ] 2>/dev/null || echo "note: SW_REPS $SW_REPS < 20 switches per size (the plan asks for >= 20)"
 for s in $SCEN $PROD_SCEN; do case $s in ident|conc|mt|switch) ;; *) echo "SCEN / PROD_SCEN: unknown scenario $s (ident conc mt switch)"; exit 1 ;; esac; done
+# the BASE gate: its thresholds parse (a gate that cannot run would end the window after BASE) and its size is measured
+case $BASE_GATE in 0|1) ;; *) echo "BASE_GATE $BASE_GATE: 1 (default) or 0"; exit 1 ;; esac
+"$PY" -I -B "$SUM" --base-gate /nonexistent-l1a-gate $GATE_ARGS > /dev/null 2>&1; [ $? = 1 ] || { echo "BASE_GATE_* thresholds rejected by $SUM: $GATE_ARGS"; exit 1; }
+"$PY" -I -B -c 'import math, sys; v = float(sys.argv[1]); (math.isfinite(v) and v > 0) or sys.exit(1)' "$MAX_BAND" 2>/dev/null || { echo "MAX_BAND $MAX_BAND: a finite number > 0 (0.10 = 10 %)"; exit 1; }
+if [ "$BASE_GATE" = 1 ] && inl switch "$SCEN"; then
+    case ",$SW_SIZES," in *",$BASE_GATE_CW_SIZE,"*) ;; *) echo "BASE_GATE_CW_SIZE $BASE_GATE_CW_SIZE is not in SW_SIZES $SW_SIZES: the BASE gate would always fail"; exit 1 ;; esac
+fi
 # another window / bench: a real run refuses, a dry run reports.  Port 8091 is checked by its listening socket only (ss):
 # nothing is sent to it
 ss -Hltn "sport = :$TPORT" 2>/dev/null | grep -q . && refuse "port $TPORT has a listener ($(ss -Hltnp "sport = :$TPORT" 2>/dev/null | head -1 | tr -s ' ' | cut -c1-120)): the test servers need it"
@@ -690,6 +729,9 @@ if [ "$DRY" = 1 ]; then
         done
         echo "      power-load.csv every 5 s from the server start to the gate; power.csv every 30 s + at each scenario start ($SMIQ); temperatures at the start, max / SM clocks / throttle rows at the end; engine env STRATA_PARK_* from /proc"
     done
+    if [ "$BASE_GATE" = 1 ] && inl switch "$SCEN"; then
+        echo "  after arm_BASE: BASE gate (l1a_summary.py --base-gate \$OUT/BASE $GATE_ARGS): fail -> log + hub post 'BASE gate failed: <why>', no further arm, production back at once (normal restore path)"
+    else echo "  BASE gate: off (BASE_GATE=$BASE_GATE, SCEN $SCEN)"; fi
     echo "  then: production restarted (EXIT trap / $GUNIT.service / $RUNIT.timer), health checked (production.json + unit env/drop-ins unchanged, engine $(basename "$PEXE") with --layer-split $SPLIT_PROD); compare_replies per arm vs BASE (conc, all levels and c=1); l1a_summary.py summary --base BASE -> summary.md; hub post"
     # self-tests (CPU only)
     miss=$(bash -c 'for f in tup bench_cg rss_peak bench_reclaim smi_rows mark gate_fix srv_up arm_run sc_run fits inl arm_scen sc_est sc_cap sc_rest; do declare -F "$f" > /dev/null || echo "function $f"; done
@@ -707,9 +749,9 @@ if [ "$DRY" = 1 ]; then
     r=$(SCEN="ident switch conc mt" RUN_ARMS="BASE BASE2" bash -c 'echo "$(sc_rest BASE switch) $(sc_rest BASE mt) $(sc_rest BASE ident)"')
     w="$(( 105 + 105 )) 0 $(( SW_EST + 210 ))"
     [ "$r" = "$w" ] && echo "  self-test: sc_rest (time kept for the scenarios after: switch -> conc + mt = ${r%% *} s): PASS" || { echo "  self-test: sc_rest gave '$r', want '$w' FAIL"; exit 1; }
-    r=$(env -u L1A_BUILD -u ARMS -u SW_SIZES -u SW_PC_SIZES -u SW_PC_REPS bash -c 'sed -n "/^L1A_BUILD=/p; /^ARMS=/p; /^SW_SIZES=/p; /^SW_PC_SIZES=/p" "$1"' sh "$0" | tr '\n' ' ')
-    case $r in *'L1A_BUILD:-ba7a7d32'*'ARMS:-BASE CANCEL BASE2}'*'SW_SIZES:-64000,128000,160000,32000'*'SW_PC_SIZES-64000,128000'*)
-        echo "  self-test: defaults L1A_BUILD ba7a7d32, ARMS 'BASE CANCEL BASE2', SW_SIZES 64K 128K 160K 32K, pause at 64K 128K: PASS" ;;
+    r=$(sed -n "/^L1A_BUILD=/p; /^ARMS=/p; /^SW_SIZES=/p; /^SW_PC_SIZES=/p; /^BASE_GATE=/p; /^BASE_GATE_MIN_N=/p" "$0" | tr '\n' ' ')
+    case $r in *'L1A_BUILD:-ba7a7d32'*'ARMS:-BASE CANCEL BASE2}'*'SW_SIZES:-64000,128000,160000,32000'*'SW_PC_SIZES-64000,128000'*'SW_PC_PAUSES:-0.1,0.2,1.0}'*'BASE_GATE:-1}'*'BASE_GATE_CW_SIZE:-128000}'*'BASE_GATE_CW_MIN_MS:-100}'*'BASE_GATE_MIN_N:-12}'*'BASE_GATE_AGE_MAX_MS:-50}'*'MAX_BAND:-0.10}'*)
+        echo "  self-test: defaults L1A_BUILD ba7a7d32, ARMS 'BASE CANCEL BASE2', SW_SIZES 64K 128K 160K 32K, pause 0.1 0.2 1.0 s at 64K 128K, BASE gate on (128K cancel_wait >= 100 ms, n >= 12, age < 50 ms), MAX_BAND 0.10: PASS" ;;
         *) echo "  self-test: defaults not as decided ($r) FAIL"; exit 1 ;; esac
     [ "$PLAN_PCT" -le "$PLAN_MAX_PCT" ] && echo "  self-test: plan ${PLAN_PCT} % of WINDOW_S <= PLAN_MAX_PCT ${PLAN_MAX_PCT} %: PASS" || echo "  self-test: plan ${PLAN_PCT} % of WINDOW_S > PLAN_MAX_PCT ${PLAN_MAX_PCT} % (a real run refuses) WARN"
     r=$("$PY" -I -B "$SWB" run --dry-run --url "http://127.0.0.1:$TPORT" $SW_ARGS | grep -c 'pause continuation after the switch block of')
@@ -733,6 +775,39 @@ if [ "$DRY" = 1 ]; then
     "$PY" -I -B "$SWB" --url "http://127.0.0.1:8090" --dry-run > /dev/null; [ $? = 2 ] && echo "  self-test: l1a_switch_bench refuses 8090: PASS" || { echo "  self-test: l1a_switch_bench does not refuse 8090 FAIL"; exit 1; }
     "$PY" -I -B "$SUM" --self-test | sed 's/^/  self-test: /'
     "$PY" -I -B "$SUM" --self-test > /dev/null || { echo "  self-test: l1a_summary FAIL"; exit 1; }
+    declare -f summarize | grep -q -- '--arms "$DONE_ARMS" --planned "$RUN_ARMS" --max-band "$MAX_BAND"' && declare -f summarize | grep -q -- '--sizes "$(case' \
+        && echo "  self-test: summarize passes the planned arms ($RUN_ARMS) apart from the ones that ran (a missing BASE2 -> INCONCLUSIVE): PASS" \
+        || { echo "  self-test: summarize does not pass --planned / --max-band FAIL"; exit 1; }
+    # the BASE gate: wired right after BASE in the arm loop; on a BASE dir without switch.json it fails (rc 1, reason
+    # line); synthetic BASE data pass / fail: l1a_summary's self-test (above)
+    grep -q '^    if \[ "$a" = BASE \]; then base_gate_check || break; fi$' "$0" \
+        && declare -f base_gate_check | grep -q 'post "BASE gate failed: $why' \
+        && echo "  self-test: BASE gate wired after arm_BASE (break -> EXIT trap -> back: the normal restore), hub post 'BASE gate failed: <why>': PASS" \
+        || { echo "  self-test: BASE gate not wired after BASE FAIL"; exit 1; }
+    mkdir -p "$OUT/selftest/BASE"
+    r=$("$PY" -I -B "$SUM" --base-gate "$OUT/selftest/BASE" $GATE_ARGS); rc=$?
+    { [ $rc = 1 ] && echo "$r" | grep -q '^why: no switch.json'; } && echo "  self-test: BASE gate on a BASE without switch.json -> FAIL (rc 1, why line): PASS" \
+        || { echo "  self-test: BASE gate without switch.json gave rc $rc ($r) FAIL"; exit 1; }
+    # base_gate_check itself (dry run: post only prints): no switch.json -> rc 1, log + 'BASE gate failed: ..' post;
+    # synthetic BASE (64K / 128K x 14 valid switches, cancel_wait 300 ms, age 20 ms) -> rc 0
+    r=$( (OUT=$OUT/selftest; base_gate_check) 2>&1); rc=$?
+    { [ $rc = 1 ] && echo "$r" | grep -q '\[hub post, not sent\] BASE gate failed: no switch.json' && grep -q '^BASE gate failed: no switch.json' "$OUT/selftest/abort.reason"; } \
+        && echo "  self-test: base_gate_check on a BASE without data -> rc 1, abort.reason, hub post 'BASE gate failed: no switch.json ..': PASS" \
+        || { echo "  self-test: base_gate_check fail path gave rc $rc ($r) FAIL"; exit 1; }
+    python3 -c 'import json, sys
+r = [{"valid": True, "b_ttft_s": 0.4, "a_t_rel_b": [0.0, 0.9], "switch_cancel_wait_ms": 300.0,
+      "lines": [{"kind": "cancel", "phase": "switch", "age_ms": 20.0, "cancel_wait_ms": 300.0}]} for _ in range(14)]
+json.dump({"sizes": {"64000": {"reps": r}, "128000": {"reps": r}}}, open(sys.argv[1], "w"))' "$OUT/selftest/BASE/switch.json"
+    r=$( (OUT=$OUT/selftest; base_gate_check) 2>&1); rc=$?
+    { [ $rc = 0 ] && echo "$r" | grep -q '==> BASE gate: PASS' && ! echo "$r" | grep -q 'hub post'; } \
+        && echo "  self-test: base_gate_check on synthetic BASE data (128K cancel_wait 300 ms, n 14, age 20 ms) -> rc 0, no post: PASS" \
+        || { echo "  self-test: base_gate_check pass path gave rc $rc ($r) FAIL"; exit 1; }
+    # a gate check that crashes (malformed switch.json: traceback, no why line) fails closed: rc 1 + 'gate check error' post
+    echo '{"sizes": {"128K": {}}}' > "$OUT/selftest/BASE/switch.json"; rm -f "$OUT/selftest/abort.reason"
+    r=$( (OUT=$OUT/selftest; base_gate_check) 2>&1); rc=$?
+    { [ $rc = 1 ] && echo "$r" | grep -q '\[hub post, not sent\] BASE gate failed: gate check error (rc 1)' && grep -q '^BASE gate failed: gate check error' "$OUT/selftest/abort.reason"; } \
+        && echo "  self-test: base_gate_check on a malformed switch.json (the check crashes) -> rc 1, 'gate check error' post (fail closed): PASS" \
+        || { echo "  self-test: base_gate_check crash path gave rc $rc ($r) FAIL"; exit 1; }
     # the l1a log lines exactly as the binary prints them (format strings in the binary) parse
     fmt=$(grep -aoE 'conversation cache: capture stopped; cancel_wait_ms=%[.0-9a-z]*( age_ms=%[.0-9a-z]*)? capture_ms=%[.0-9a-z]* complete=%d retain=%d cut=%zu/%zu ckpt_cancel=%d' "$L1A_EXE" | head -1)
     case $fmt in *age_ms=*) smp=$(LC_ALL=C printf "strata serve: $(echo "$fmt" | sed 's/%zu/%d/g')" 312.45 80.5 290.1 0 0 3 4 1 2>/dev/null) ;;
@@ -800,5 +875,6 @@ run_arm() { STEP_KEEP=$(keep_for "$1"); DONE_ARMS="${DONE_ARMS:+$DONE_ARMS }$1";
 for a in $RUN_ARMS; do
     l=$(limits); [ -n "$l" ] && [ "$l" != "$LIM0" ] && { log "POWER LIMIT CHANGED ($l W, start $LIM0 W): no further arm starts"; break; }
     run_arm "$a"
+    if [ "$a" = BASE ]; then base_gate_check || break; fi
 done
 exit 0                                           # -> EXIT trap: production back, health, summary, hub post

@@ -22,17 +22,19 @@ text keyed by --run-id (the window passes one key per window, so every arm gets 
              sha256 across arms): after a conversation's last switch a continuation of the switched chain (conversation
              + the last switch's A turn + a fixed assistant text + a fixed ask), after the size a fork follow-up per
              conversation (conversation + the fixed ask).
-             A switch counts as valid when A still streamed at B's send and at B's first text.
+             A switch counts as valid when A still streamed at B's send, B delivered at least one text delta (B's
+             first text) and A still streamed at B's first text (a B without text: invalid, no switch).
              Pauses of --pause s between requests let the capture a request leaves finish (no cancel_wait at A's start).
              --deadline EPOCH (the window: the scenario's cap): a size starts only when its warm-up + 12 switches fit;
              no warm-up / switch starts within --deadline-margin s (+ its own expected time) of it.
              Blocking waits per switch (switch_block_ms): cancel_wait + settle_wait + start_wait (every site) + drop_wait +
              a due park's wait_ms of the lines in the switch window (block_ms).
              Pause continuation (--pc-sizes, default 64K and 128K, after that size's switch block and follow-ups; --pc-reps
-             pairs per pause of --pc-pauses, default 3 x 0.2 s and 1.0 s, interleaved): a completed solo turn T1 of a warm
+             pairs per pause of --pc-pauses, default 3 x 0.1 s, 0.2 s and 1.0 s, interleaved): a completed solo turn T1 of a warm
              conversation, the pause after its end, the next turn T2 of the same conversation (T1 + its reply + an ask).
              T2's start takes the background capture T1 left with due=false (from_live) at age ~ the pause: the !due takes
-             of the 100-450 ms and > 600 ms classes (the switch hits < 50 ms).  Per pair: T2's TTFT, take (!due / due /
+             of the 50-100 / 100-450 ms (0.1 s, a young running capture; Fable / Gemini #23058 / #23059), 100-450 ms
+             (0.2 s) and > 600 ms (1.0 s) classes (the switch hits < 50 ms).  Per pair: T2's TTFT, take (!due / due /
              none), from_live, age_ms / class, cancel_wait, blocking waits, the joined lines; no concurrent stream (worst
              gap None).  A T2 that missed from_live (due park) is diagnosis only (see one_pause's comment).
              SIGINT (the window's timeout) and errors keep what is done ("partial").
@@ -62,7 +64,7 @@ KEEP = ("capture stopped", "settle_wait_ms", "conversation cache: parked", "stra
         "discard_ms=", "capture dropped")
 GEN_RE = re.compile(r"(\d+) generated in ")
 # the age classes of a !due take (age_ms of 'capture stopped': the capture's age when the next request took it); the
-# switch hits < 50 ms, the pause scenario 100-450 ms (pause 0.2 s) and > 600 ms (pause 1.0 s, a complete capture)
+# switch hits < 50 ms, the pause scenario ~50-450 ms (pause 0.1 s), 100-450 ms (0.2 s) and > 600 ms (1.0 s, a complete capture)
 AGE_CLASSES = ((0.0, 50.0, "<50"), (50.0, 100.0, "50-100"), (100.0, 450.0, "100-450"), (450.0, 600.0, "450-600"),
                (600.0, float("inf"), ">600"))
 MIN_REPS = 12                     # a size starts only when this many switches still fit (the summary's n floor)
@@ -260,7 +262,7 @@ def plan(a):
          f"  pause continuation after the switch block of {', '.join(f'{z // 1000}K' for z in sizes if z in pc_sizes(a)) or 'no size'}: "
          f"{a.pc_reps} x per pause {', '.join(f'{p:g} s' for p in pc_pauses(a))} (interleaved): a solo turn T1 of conversation "
          f"0/1 ({a.pc_tokens} tokens), the pause after its end, the next turn T2 ({a.fu_tokens} tokens) - its start takes the "
-         f"background capture T1 left with due=false (age ~ the pause: !due takes in the 100-450 / > 600 ms classes); "
+         f"background capture T1 left with due=false (age ~ the pause: !due takes in the 50-100 / 100-450 / > 600 ms classes); "
          f"~{sum(pc_est(a, z) for z in sizes):.0f} s",
          f"  a size starts only when its warm-up + {MIN_REPS} switches fit before the deadline; every warm-up / switch "
          f"checks it; estimate ~{est(a)} s (~{per_switch(a):.1f} s per switch); deadline margin {a.deadline_margin} s"]
@@ -285,6 +287,27 @@ def est(a):
 
 def left(a):
     return None if not a.deadline else a.deadline - time.time()
+
+
+def a_live_at(times, t):
+    """A still streamed at t: a text delta of A arrived at or after t (None: no t)"""
+    return None if t is None else bool(times) and max(times) >= t
+
+
+def switch_why(a_streaming, times, b_first, ra, rb):
+    """why a switch is not valid ([] = valid).  Valid only when A still streamed at B's send, B delivered at least one
+    text delta (b_first; a B without one never joined the batch as a decoding stream: no switch happened) and A still
+    streamed at B's first text (Codex-Astra #23057)."""
+    why = []
+    if not a_streaming:
+        why.append("A ended before B was sent")
+    if b_first is None:
+        why.append("B gave no text delta")
+    elif not a_live_at(times, b_first):
+        why.append("A ended before B's first text")
+    if ra.get("err") or rb.get("err"):
+        why.append(f"error A {ra.get('err')} B {rb.get('err')}")
+    return why
 
 
 def one_switch(a, m, tail, size, c, i, msgs):
@@ -315,14 +338,9 @@ def one_switch(a, m, tail, size, c, i, msgs):
     swp = [x for x in lines if x["phase"] == "switch"]
     pr = [x for x in lines if x["kind"] == "prompt"]
     a_line = max(pr, key=lambda x: x["prompt"]) if pr else None
-    why = []
-    if not a_streaming:
-        why.append("A ended before B was sent")
-    if ended:
-        why.append("A ended before B's first text")
-    if ra.get("err") or rb.get("err"):
-        why.append(f"error A {ra.get('err')} B {rb.get('err')}")
+    why = switch_why(a_streaming, times, b_first, ra, rb)
     rec.update(valid=not why, why="; ".join(why), a=PB.slim(ra), b=PB.slim(rb), a_chunks=len(times),
+               b_delta=b_first is not None, a_streaming_at_b_first=a_live_at(times, b_first),
                a_gap_med_pre_s=None if med_pre is None else round(med_pre, 4),
                worst_gap_s=None if worst is None else round(worst, 4),
                b_ttft_s=None if rb.get("ttft") is None else round(rb["ttft"], 4),
@@ -702,6 +720,46 @@ def self_test():
         with quiet:
             res = run(ns, {})
         chk(res.get("skipped") == [2000, 3000] and not res["sizes"], "run: sizes skipped when warm-up + 12 switches do not fit")
+        # switch validity (Codex-Astra #23057): B must deliver a text delta, A must still stream at B's first text
+        ok_r = {"err": None}
+        chk(switch_why(True, [1.0, 2.0, 3.0], 2.5, ok_r, ok_r) == []
+            and switch_why(True, [1.0, 2.0, 3.0], None, ok_r, ok_r) == ["B gave no text delta"]
+            and switch_why(True, [1.0, 2.0], 2.5, ok_r, ok_r) == ["A ended before B's first text"]
+            and switch_why(False, [1.0], None, ok_r, ok_r) == ["A ended before B was sent", "B gave no text delta"],
+            "switch_why: valid only with B's text delta and A streaming at B's first text")
+        bmode = {"b": "none"}
+
+        def nob_request(url, b, timeout=900, on_delta=None, keep_text=False, **kw):
+            isb = b["messages"][-1]["content"].endswith("Summarize the words above in one sentence.")
+            t0 = time.time()
+            r = {"t_send": t0, "t_first": None, "t_end": None, "err": None, "sha": "x", "ttft": None}
+            for k in range(0 if isb and bmode["b"] == "none" else 3 if isb else 40):
+                time.sleep(0.004 if not isb else 0.002)
+                t = time.time()
+                r["t_first"] = r["t_first"] or t
+                if on_delta:
+                    on_delta(t, 3)
+            if isb and bmode["b"] == "late":       # B's first text after A's last chunk
+                time.sleep(0.4)
+                r["t_first"] = time.time()
+            r["t_end"] = time.time()
+            r["ttft"] = None if r["t_first"] is None else r["t_first"] - t0
+            return r
+        PB.request = nob_request
+        tl0 = LogTail("")
+        ns2 = types.SimpleNamespace(**{**vars(ns), "b_after": 0.01, "deadline": 0.0})
+        rn = one_switch(ns2, "m", tl0, 2000, 0, 0, conv0)
+        bmode["b"] = "late"
+        rl = one_switch(ns2, "m", tl0, 2000, 0, 1, conv0)
+        bmode["b"] = "ok"
+        ro = one_switch(ns2, "m", tl0, 2000, 0, 2, conv0)
+        chk(not rn["valid"] and "B gave no text delta" in rn["why"] and rn["b_delta"] is False
+            and not rl["valid"] and "A ended before B's first text" in rl["why"] and rl["a_streaming_at_b_first"] is False
+            and ro["valid"] and ro["b_delta"] and ro["a_streaming_at_b_first"],
+            f"one_switch: B without a text delta -> invalid ({rn['why']}), B's first text after A's end -> invalid "
+            f"({rl['why']}), normal -> valid ({ro['valid']})")
+        chk("0 valid" in size_line(2000, [rn, rl]) and "1 valid" in size_line(2000, [rn, rl, ro]),
+            "size line counts only valid switches")
         # one_pause on a fake engine log: !due take (cancel line, age 150 ms, from_live) and a due park (not live)
         with tempfile.TemporaryDirectory() as d:
             lp = os.path.join(d, "engine.log")
@@ -770,7 +828,7 @@ def main():
     ap.add_argument("--pause", type=float, default=2.0)
     ap.add_argument("--fu-tokens", type=int, default=48)
     ap.add_argument("--pc-sizes", default="64000,128000", help="sizes with the pause continuation ('' = none)")
-    ap.add_argument("--pc-pauses", default="0.2,1.0", help="pauses after T1's end (s)")
+    ap.add_argument("--pc-pauses", default="0.1,0.2,1.0", help="pauses after T1's end (s)")
     ap.add_argument("--pc-reps", type=int, default=3, help="pairs per pause and size (0 = no pause continuation)")
     ap.add_argument("--pc-tokens", type=int, default=64, help="T1's max_tokens")
     ap.add_argument("--deadline", type=float, default=0.0, help="epoch; 0 = none")

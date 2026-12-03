@@ -31,11 +31,29 @@ no GPU; it only reads files the window wrote under --dir.
                vs <base>2, worst stream gap p90 (sizes >= 64K pooled) below both, every load metric within the drift
                band (or better), run VALID.  '==> decide BOTH vs CANCEL' when both ran: BOTH beats CANCEL only if BOTH is a
                candidate and its worst gap p90 is lower than CANCEL's by more than the <base>/<base>2 band.
+               --planned: the arms the window planned (--arms = the ones that ran); a planned <base>2 that did not run,
+               or a missing mandatory metric of the three-way comparison (cancel_wait p50, worst gap p90, a load value or
+               its drift band) -> INCONCLUSIVE, never a candidate against <base> alone.  Path proof per size >= 64K:
+               CANCEL / BOTH need >= MIN_N and >= 80 % of the valid switches with a cut > 0 cancel line in the switch's
+               own window, else that size is INCONCLUSIVE (the gap stats stay over all valid switches).  Pause class
+               rows use only the !due pairs of the common class; the overall median is a separate line.
+               A switch counts as valid only when B delivered a text delta and A still streamed at B's first text
+               (sw_valid; older switch.json files are re-checked).  Drift band cap (--max-band, default 0.10): a
+               decision metric (cancel_wait p50 per size >= 64K, worst gap p90, a load metric) whose raw
+               |<base>2 / <base> - 1| exceeds it -> every lever INCONCLUSIVE (reference too noisy).
+  --base-gate ARMDIR  the early abort check the window runs right after BASE (Fable-5.2 #23058) on ARMDIR/switch.json:
+               FAIL when the 128K (--gate-cw-size) switch-window cancel_wait p50 < 100 ms (--gate-cw-min-ms), a size
+               >= 64K has < 12 (--gate-min-n) valid switches with a switch-window cancel line, or the switch-window
+               age_ms p50 >= 50 ms (--gate-age-max-ms; <= 0: off).  '==> BASE gate: PASS|FAIL: <why> (..)', exit 0 / 1
   --self-test  a synthetic window directory through the whole summary (expects CANCEL a candidate, BOTH an identity
                FAIL, DEFER no drop, a power-limit change INVALID, age classes / pause cells compared only where hit,
-               BOTH vs CANCEL against the band)
+               BOTH vs CANCEL against the band, an abort after CANCEL with BASE2 planned -> INCONCLUSIVE, a BASE2 load
+               metric missing -> INCONCLUSIVE, a size with too few path-proven switches -> INCONCLUSIVE, pause class rows
+               without due / other-class pairs, B without text / A ended before B's first text -> not valid, the BASE
+               gate on synthetic BASE data (pass) and CANCEL / old-age / missing-size / no-data (fail), a BASE2 band
+               above the cap -> INCONCLUSIVE)
 """
-import argparse, csv, json, os, re, statistics, sys, tempfile
+import argparse, csv, json, math, os, re, statistics, sys, tempfile
 from pathlib import Path
 
 # (age_ms: the l1a builds after c8548c2d; start_wait / discard / capture dropped: those builds only)
@@ -51,6 +69,8 @@ CONC_RE = re.compile(r"(\d+) common uids - identical (\d+), different (\d+)(?:, 
 BIG = 64000                         # the sizes the cancel_wait rule looks at
 MIN_N = 12                          # valid switches with a switch cancel line per size >= BIG (arm and every reference)
 MIN_VALID = 0.8                     # valid / all switches per size >= BIG (a low share: another mechanism)
+MIN_PROOF = 0.8                     # CANCEL / BOTH: path-proven switches (cut > 0 in the switch window) per size >= BIG:
+                                    # >= MIN_N and >= MIN_PROOF of the valid switches, else that size is INCONCLUSIVE
 BAND_MIN = {"conc TTFT p95 @12 s": 0.05}   # tail metrics (2 rounds): a wider floor than --min-band
 LEVELS = (1, 2, 4, 8, 12)
 # the age classes of a !due take (age_ms of 'capture stopped'; the l1a builds after c8548c2d): a class counts as hit in an
@@ -148,8 +168,20 @@ def sw_sizes(d, x):
     return {int(k): v for k, v in (j.get("sizes") or {}).items()}, j
 
 
+def sw_valid(r):
+    """a valid switch (Codex-Astra #23057): the bench's flag, B delivered at least one text delta (b_ttft_s; b_delta
+    where recorded) and A still streamed at B's first text (A's last text delta at or after it: a_t_rel_b vs b_ttft_s,
+    both relative to B's send; a_streaming_at_b_first where recorded).  Older switch.json files whose bench accepted a
+    B without text are re-checked here, not trusted."""
+    if not r.get("valid") or r.get("b_ttft_s") is None or r.get("b_delta") is False \
+            or r.get("a_streaming_at_b_first") is False:
+        return False
+    at = [t for t in r.get("a_t_rel_b") or [] if t is not None]
+    return bool(at) and max(at) >= r["b_ttft_s"]
+
+
 def sw_stats(reps):
-    v = [r for r in reps if r.get("valid")]
+    v = [r for r in reps if sw_valid(r)]
     lines = [ln for r in reps for ln in r.get("lines") or []]
     cl = [ln for ln in lines if ln.get("kind") == "cancel"]
     return {"n": len(reps), "valid": len(v),
@@ -161,6 +193,11 @@ def sw_stats(reps):
             "gap": [r.get("worst_gap_s") for r in v], "bt": [r.get("b_ttft_s") for r in v],
             "gpre": [r.get("a_gap_med_pre_s") for r in v],
             "ck": [r.get("a_ckpts") for r in v if r.get("a_ckpts") is not None],
+            # path proof: valid switches whose switch window holds a cancel line with cut > 0 (and ckpt_cancel=1 where
+            # logged), i.e. the checkpoint cancel itself cut this switch's capture - not the old K/V cancel (cut=0)
+            "proof": sum(1 for r in v if any(ln.get("kind") == "cancel" and ln.get("phase") == "switch"
+                                             and (ln.get("cut") or 0) > 0 and ln.get("ckpt_cancel", 1) == 1
+                                             for ln in r.get("lines") or [])),
             # the rest of the same stall, per valid switch (switch window): slot_chain_settle, ParkThreads::start waits
             "ssettle": [r.get("switch_settle_wait_ms") for r in v if r.get("switch_settle_wait_ms") is not None],
             "sstart": [r.get("switch_start_wait_ms") for r in v if r.get("switch_start_wait_ms") is not None],
@@ -175,6 +212,58 @@ def hist(ages):
         c = age_class(a)
         h[c if c else "no age"] = h.get(c if c else "no age", 0) + 1
     return h
+
+
+# ------------------------------------------------------------------------------------------------------- BASE gate
+GATE = {"cw_size": 128000, "cw_min_ms": 100.0, "min_n": 12, "age_max_ms": 50.0}
+
+
+def base_gate(armdir, cw_size=GATE["cw_size"], cw_min_ms=GATE["cw_min_ms"], min_n=GATE["min_n"],
+              age_max_ms=GATE["age_max_ms"]):
+    """Early abort after BASE (Fable-5.2 #23058): does BASE's switch block show the term the window measures?  FAIL
+    when (a) at cw_size the switch-window cancel_wait p50 of the valid switches is below cw_min_ms (or cw_size not
+    measured), (b) any size >= 64K (measured or asked for in switch.json args) has fewer than min_n valid switches with a
+    switch-window cancel line, (c) the switch-window cancel lines' age_ms p50 (valid switches, sizes >= 64K pooled) is
+    >= age_max_ms (or no age_ms at all; age_max_ms <= 0 skips (c), for a build without age_ms).
+    -> (ok, [why], info)"""
+    j = ld(Path(armdir) / "switch.json")
+    if not j:
+        return False, ["no switch.json (the switch scenario did not run or write)"], ""
+    sz = {int(k): v for k, v in (j.get("sizes") or {}).items()}
+    try:
+        req = {int(q) for q in str((j.get("args") or {}).get("sizes") or "").split(",") if q.strip()}
+    except ValueError:
+        req = set()
+    big = sorted({k for k in sz if k >= BIG} | {k for k in req if k >= BIG})
+    why, info, ages = [], [], []
+    if not big:
+        why.append(f"no switch size >= {BIG // 1000}K")
+    for k in big:
+        reps = (sz.get(k) or {}).get("reps") or []
+        v = [r for r in reps if sw_valid(r)]
+        wc = [r for r in v if r.get("switch_cancel_wait_ms") is not None]
+        info.append(f"{k // 1000}K {len(wc)}/{len(v)}/{len(reps)}")
+        if len(wc) < min_n:
+            why.append(f"{k // 1000}K: {len(wc)} valid switches with a switch-window cancel line (< {min_n})")
+        ages += [ln.get("age_ms") for r in v for ln in r.get("lines") or []
+                 if ln.get("kind") == "cancel" and ln.get("phase") == "switch" and ln.get("age_ms") is not None]
+    cw = None
+    if cw_size not in sz:
+        why.append(f"{cw_size // 1000}K not measured (no cancel_wait p50)")
+    else:
+        cw = pct([r.get("switch_cancel_wait_ms") for r in sz[cw_size].get("reps") or [] if sw_valid(r)], 50)
+        if cw is None or cw < cw_min_ms:
+            why.append(f"{cw_size // 1000}K switch-window cancel_wait p50 {f(cw)} ms < {cw_min_ms:g} ms")
+    ag = pct(ages, 50)
+    if age_max_ms > 0:
+        if ag is None:
+            why.append("no age_ms in the switch-window cancel lines")
+        elif ag >= age_max_ms:
+            why.append(f"switch-window age_ms p50 {f(ag)} ms >= {age_max_ms:g} ms (not the switch's < {age_max_ms:g} ms class)")
+    info = (f"{cw_size // 1000}K cancel_wait p50 {f(cw)} ms (min {cw_min_ms:g}), age_ms p50 {f(ag)} ms (max "
+            f"{age_max_ms:g}{', off' if age_max_ms <= 0 else ''}, n {len(ages)}), valid switches with a switch cancel line / "
+            f"valid / switches {', '.join(info) or '-'} (min {min_n})")
+    return not why, why, info
 
 
 # -------------------------------------------------------------------------------------------------------- validity
@@ -330,12 +419,23 @@ def mt_replies(d, tag, x):
 
 
 # ---------------------------------------------------------------------------------------------------------- summary
-def summary(d, arms, base, tag, min_band=0.02, out=print):
+def summary(d, arms, base, tag, min_band=0.02, out=print, planned=None, sizes_req=None, max_band=0.10):
+    """arms: the arms that ran (or started); planned: the arms the window planned (default: arms).  The decision is the
+    planned comparison: a repeat arm <base>2 that was planned but did not run (an abort after CANCEL) or any mandatory
+    metric missing for it makes a lever INCONCLUSIVE, never a candidate against <base> alone.  sizes_req: the switch
+    sizes the window asked for (as the switch.json args; a size >= 64K missing in every arm stays in the rule)."""
     d = Path(d)
-    rep = base + "2" if base + "2" in arms else None
+    planned = list(planned or arms)
+    arms = list(arms)
+    rep = base + "2" if base + "2" in planned or base + "2" in arms else None     # the planned repeat (decision)
+    rep_run = rep if rep in arms else None                                          # ... and whether it ran
+    notrun = [x for x in planned if x not in arms]
     V, R = verdicts(d, arms)
     L = [f"# L1a window summary ({d.name})", "",
-         f"Arms {' '.join(arms)}; base {base}" + (f", drift / identity repeat {rep}" if rep else ", no repeat arm (no drift band)"), ""]
+         f"Arms {' '.join(arms)}; base {base}" + (f", drift / identity repeat {rep}" if rep_run else
+                                                  f", repeat arm {rep} planned but NOT RUN (no drift band; decision INCONCLUSIVE)"
+                                                  if rep else ", no repeat arm (no drift band)")
+         + (f"; planned but not run: {' '.join(notrun)}" if notrun else ""), ""]
     # arms
     L += ["## Arms and run validity", "", "| arm | exe | changes vs production | rc | engine starts | FAIL lines | power limit W | "
           "throttle rows pcap / slowdown+thermal / brake of n | run |", "|---|---|---|---|---|---|---|---|---|"]
@@ -344,7 +444,8 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
         v = R[x]
         L.append(f"| {x} | {a.get('exe_name', '-')} | {a.get('changes', '-')} | {v['rc']} | {v['starts']} | {len(v['fl'])} | "
                  f"{'/'.join(map(str, v['lim'])) or '-'} | {v['th'][0]} / {v['th'][1]} / {v['th'][2]} of {v['rows']} | {V[x]} |")
-    L += [""] + [f"==> validity {x}: {V[x]}" for x in arms] + [""]
+    L += [""] + [f"==> validity {x}: {V[x]}" for x in arms] + [f"==> validity {x}: NOT RUN (planned; the window ended before it)"
+                                                               for x in notrun] + [""]
     # switch per size
     SZ = {x: sw_sizes(d, x)[0] for x in arms}
     sizes = sorted({k for x in arms for k in SZ[x]})
@@ -358,16 +459,16 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
           "switch window of a valid switch; settle all = every settle line during the switches.  Priming switches (one per "
           "conversation) are not in the table.  blocking waits = cancel_wait + settle_wait + start_wait (every site) + "
           "drop_wait + a due park's wait_ms of the switch window's lines (sum per switch), next to the worst client gap.", "",
-          "| size | arm | switches / valid | cancel_wait switch ms p50/p90/p99 | all cancel lines ms p50/p90/p99 | cut lines | "
+          "| size | arm | switches / valid | path-proven (cut > 0 in the switch window) | cancel_wait switch ms p50/p90/p99 | all cancel lines ms p50/p90/p99 | cut lines | "
           "capture_ms p50 | switch settle ms p50/p90 | switch start_wait ms p50/p90 | settle all ms p50/p90 | "
           "worst gap s p50/p90 | blocking waits ms p50/p90 | A gap before s | B TTFT s p50/p90 | A ckpts |",
-          "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+          "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for k in sizes:
         for x in arms:
             s = ST.get((x, k))
             if not s:
                 continue
-            L.append(f"| {k // 1000}K | {x} | {s['n']} / {s['valid']} | {ppp(s['sw'])} | {ppp(s['all'])} | {s['cut']} of {s['ncl']} | "
+            L.append(f"| {k // 1000}K | {x} | {s['n']} / {s['valid']} | {s['proof']} | {ppp(s['sw'])} | {ppp(s['all'])} | {s['cut']} of {s['ncl']} | "
                      f"{f(pct(s['cap'], 50))} | {ppp(s['ssettle'], 1, (50, 90))} | {ppp(s['sstart'], 1, (50, 90))} | "
                      f"{ppp(s['settle'], 1, (50, 90))} | {ppp(s['gap'], 3, (50, 90))} | {ppp(s['block'], 1, (50, 90))} | "
                      f"{f(pct(s['gpre'], 50), 4)} | {ppp(s['bt'], 3, (50, 90))} | {f(statistics.median(s['ck']) if s['ck'] else None, 0)} |")
@@ -409,7 +510,7 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
     HIT = {}
     for x in arms:
         srcs = [("engine.log", [q["age"] for q in E[x]["cancel"]]),
-                ("switch windows", [ln.get("age_ms") for k in SZ[x] for r in SZ[x][k].get("reps") or [] if r.get("valid")
+                ("switch windows", [ln.get("age_ms") for k in SZ[x] for r in SZ[x][k].get("reps") or [] if sw_valid(r)
                                     for ln in r.get("lines") or [] if ln.get("kind") == "cancel" and ln.get("phase") == "switch"]),
                 ("pause T2 takes", [r.get("take_age_ms") for k in PC[x] for r in PC[x][k] if r.get("valid") and r.get("take") == "!due"])]
         for src, ages in srcs:
@@ -472,10 +573,20 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
                 cx, vx = cells[(k, p, x)]
                 cb, vb = cells[(k, p, base)]
                 if cx and cx == cb:
-                    L.append(f"==> pause {k // 1000}K {p:g} s {x} vs {base} (class {cx} hit in both): T2 TTFT p50 "
-                             f"{f(pct([r.get('t2_ttft_s') for r in vx], 50), 3)} vs {f(pct([r.get('t2_ttft_s') for r in vb], 50), 3)} s, "
-                             f"blocking waits p50 {f(pct([r.get('take_block_ms') for r in vx], 50))} vs "
-                             f"{f(pct([r.get('take_block_ms') for r in vb], 50))} ms INFO")
+                    # the class row: only the !due pairs of that class (a due / none / other-class T2 is another path)
+                    def cls(v, c=cx):
+                        return [r for r in v if r.get("take") == "!due" and age_class(r.get("take_age_ms")) == c]
+                    qx, qb = cls(vx), cls(vb)
+                    L.append(f"==> pause {k // 1000}K {p:g} s {x} vs {base} (class {cx} hit in both; its !due pairs only, "
+                             f"n {len(qx)} / {len(qb)}): T2 TTFT p50 "
+                             f"{f(pct([r.get('t2_ttft_s') for r in qx], 50), 3)} vs {f(pct([r.get('t2_ttft_s') for r in qb], 50), 3)} s, "
+                             f"blocking waits p50 {f(pct([r.get('take_block_ms') for r in qx], 50))} vs "
+                             f"{f(pct([r.get('take_block_ms') for r in qb], 50))} ms INFO")
+                    L.append(f"==> pause {k // 1000}K {p:g} s {x} vs {base} overall (every valid T2, any take, n {len(vx)} / "
+                             f"{len(vb)}): T2 TTFT p50 {f(pct([r.get('t2_ttft_s') for r in vx], 50), 3)} vs "
+                             f"{f(pct([r.get('t2_ttft_s') for r in vb], 50), 3)} s, blocking waits p50 "
+                             f"{f(pct([r.get('take_block_ms') for r in vx], 50))} vs {f(pct([r.get('take_block_ms') for r in vb], 50))} ms "
+                             f"(mixes takes: not a class comparison) INFO")
                 else:
                     L.append(f"==> pause {k // 1000}K {p:g} s {x} vs {base}: no common !due class with >= {MIN_PC_N} takes "
                              f"({x} {cx or '-'}, {base} {cb or '-'}): no comparison claimed INFO")
@@ -485,8 +596,9 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
     names = [n for n, _, _ in M[arms[0]]] if arms else []
     band = []
     for i in range(len(names)):
-        b, r2 = (M.get(base) or [(None, None, None)] * len(names))[i][1], (M.get(rep) or [(None, None, None)] * len(names))[i][1] if rep else None
-        band.append(max(abs(r2 / b - 1), BAND_MIN.get(names[i], min_band)) if rep and b and r2 is not None else None)
+        b, r2 = (M.get(base) or [(None, None, None)] * len(names))[i][1], (M.get(rep_run) or [(None, None, None)] * len(names))[i][1] if rep_run else None
+        # (a repeat value <= 0 - an errored load run - is no drift band: missing, not a 100 % band)
+        band.append(max(abs(r2 / b - 1), BAND_MIN.get(names[i], min_band)) if rep_run and b and r2 is not None and r2 > 0 else None)
     L += ["## Load (bench_concurrency levels 1,2,4,8,12 x 2 rounds, 512 tokens; bench_multiturn 16 x 3, --doc 8000; greedy)", "",
           f"ratio = arm / {base}; band = max(|{rep} / {base} - 1|, {min_band}; conc TTFT p95 @12: "
           f"{BAND_MIN['conc TTFT p95 @12 s']}); + / - = better / worse outside the band", "",
@@ -507,9 +619,9 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
         L.append(f"| {nm} | {f(band[i], 3)} | " + " | ".join(cells) + " |")
     L.append("")
     # identity
-    fb, fr = fu_replies(d, base), fu_replies(d, rep) if rep else None
-    cb, cr = fu_replies(d, base, "conts"), (fu_replies(d, rep, "conts") if rep else None)
-    ib, ir = ident_replies(d, base), (ident_replies(d, rep) if rep else None)
+    fb, fr = fu_replies(d, base), fu_replies(d, rep_run) if rep_run else None
+    cb, cr = fu_replies(d, base, "conts"), (fu_replies(d, rep_run, "conts") if rep_run else None)
+    ib, ir = ident_replies(d, base), (ident_replies(d, rep_run) if rep_run else None)
     if ir is not None and not ir:
         ir = None
     ib2 = ident_replies(d, base, "ident2.json")
@@ -520,11 +632,11 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
           "strict: the switch scenario's serialized items (continuations of the chain that went through the switches; "
           "fork follow-ups from the conversation), perf3_bench ident c=1 items, "
           f"compare_replies c=1 of the conc run; vs {base} on the items {base} reproduced"
-          + (f" in {rep}" if rep else "") + ". INFO: ident concurrent items, conc all levels, switch A / B replies, mt replies.",
+          + (f" in {rep_run}" if rep_run else "") + ". INFO: ident concurrent items, conc all levels, switch A / B replies, mt replies.",
           "", "Not covered (REPORT W4): top-k logprobs, resume / read_n per request, the 'due park after retain' scenario; "
           "a stopped capture is mostly dropped whole in every arm, so these strict items mainly show the absence of gross "
           "corruption on the switched chain (see the retain note above).", ""]
-    if rep:
+    if rep_run:
         v1 = strict_cmp("follow-ups", fb, None, fr or {})
         v0 = strict_cmp("continuations", cb, None, cr or {})
         v2 = strict_cmp("ident c=1", ib, None, ident_replies(d, rep))
@@ -566,14 +678,22 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
           f"p50 at every size >= {BIG // 1000}K down >= 50 % vs {base}" + (f" and {rep}" if rep else "") +
           "; worst stream gap p90 (sizes >= 64K pooled) below " + (f"{base} and {rep}" if rep else base) +
           f"; every load metric within the band or better; run VALID; at every size >= {BIG // 1000}K in the arm and every "
-          f"reference >= {MIN_N} valid switches with a switch cancel line and valid / switches >= {MIN_VALID:.0%} (else "
-          "INCONCLUSIVE).  DEFER does not target cancel_wait: its line is INFO.  BOTH beats CANCEL only if both ran, BOTH "
+          f"reference >= {MIN_N} valid switches with a switch cancel line and valid / switches >= {MIN_VALID:.0%}, and for "
+          f"CANCEL / BOTH >= {MIN_N} and >= {MIN_PROOF:.0%} of the valid switches path-proven (a cancel line with cut > 0 "
+          "in the switch's own window) (else INCONCLUSIVE).  A planned reference that did not run (e.g. "
+          f"{base}2 after an abort) or a missing mandatory metric (cancel_wait p50, worst gap p90, a load value or its "
+          f"drift band) -> INCONCLUSIVE; a {base}/{rep or base + '2'} drift band above {max_band * 100:g} % in any decision metric "
+          "(cancel_wait p50 per size >= 64K, worst gap p90, a load metric) -> INCONCLUSIVE (reference too noisy).  "
+          "A valid switch: B delivered a text delta and A still streamed at B's first text.  DEFER does not target cancel_wait: its line is INFO.  BOTH beats CANCEL only if both ran, BOTH "
           f"is a candidate and its worst gap p90 (>= 64K pooled) is lower than CANCEL's by more than the {base}/"
           f"{rep or base + '2'} band |p90 {rep or base + '2'} - p90 {base}| (no repeat arm: no claim).  The pause "
           "continuation and the age classes are INFO (not part of the rule).", ""]
     refs = [r for r in (base, rep) if r and r in arms]
+    # mandatory references of the planned comparison that are missing (not run): INCONCLUSIVE, never a candidate
+    # against the rest
+    miss_ref = [r for r in (base, rep) if r and r not in arms]
     GX, VD = {}, {}
-    REQ = set()                                      # the sizes l1a_switch_bench was asked for (switch.json args)
+    REQ = {int(s) for s in (sizes_req or []) if str(s).strip()}   # the sizes asked for (--sizes and switch.json args)
     for x in arms:
         try:
             REQ |= {int(s) for s in str(((sw_sizes(d, x)[1] or {}).get("args") or {}).get("sizes") or "").split(",") if s.strip()}
@@ -582,21 +702,55 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
 
     def gp90(y, key="gap", q=90):
         return pct([g for k in sizes if k >= BIG for g in (ST.get((y, k)) or {}).get(key, [])], q)
+    # drift band cap (owner decision): the raw |<base>2 / <base> - 1| of every decision metric (cancel_wait p50 per size
+    # >= 64K, worst gap p90 >= 64K pooled, each load metric); one above max_band -> the reference is too noisy to rate a
+    # lever against: INCONCLUSIVE
+    noisy, nb = [], []
+    if rep_run and base in arms:
+        bigs = sorted({k for k in sizes if k >= BIG} | {k for k in REQ if k >= BIG})
+        dm = [(f"cancel_wait p50 {k // 1000}K", pct((ST.get((base, k)) or {}).get("sw", []), 50),
+               pct((ST.get((rep_run, k)) or {}).get("sw", []), 50)) for k in bigs]
+        dm.append(("worst gap p90 >=64K", pct([g for k in bigs for g in (ST.get((base, k)) or {}).get("gap", [])], 90),
+                   pct([g for k in bigs for g in (ST.get((rep_run, k)) or {}).get("gap", [])], 90)))
+        dm += [(nm, M[base][i][1], M[rep_run][i][1]) for i, nm in enumerate(names)]
+        for nm, b0, b2 in dm:
+            if b0 and b2 is not None and b2 > 0:
+                raw = abs(b2 / b0 - 1)
+                nb.append((raw, nm))
+                if raw > max_band:
+                    noisy.append(f"{nm} {raw * 100:.1f} %")
+        top = max(nb) if nb else None
+        L.append(f"==> drift band {rep_run}/{base}: max {f(top[0] * 100 if top else None)} % ({top[1] if top else '-'}) "
+                 f"of cap {max_band * 100:g} %; " + (f"above the cap: {', '.join(noisy)} -> reference too noisy, every lever "
+                                                     f"INCONCLUSIVE" if noisy else "every decision metric within the cap")
+                 + (" WARN" if noisy else " INFO"))
     for x in arms:
         if x in (base, rep, "PROD"):
             continue
-        why = []
+        why, miss = [], [f"reference {r} planned but not run" for r in miss_ref]
+        if noisy:
+            miss.append(f"reference too noisy: {base}/{rep_run} band above {max_band * 100:g} % in {', '.join(noisy)}")
         if ID.get(x) != "PASS":
             why.append(f"identity {ID.get(x)}")
         if not V[x].startswith("VALID"):
             why.append(f"run {V[x]}")
-        for r in refs:
+        for r in refs:                               # an invalid / skipped reference says nothing about the lever
             if not V[r].startswith("VALID"):
-                why.append(f"reference {r} run {V[r]}")
+                miss.append(f"reference {r} run {V[r]}")
         e = E[x]
+        inc, pf = [], []
         if x in ("CANCEL", "BOTH"):
             if 1 not in e["cc"] or 0 in e["cc"] or not any(q["cut"] for q in e["cancel"]):
                 why.append(f"CANCEL path not shown (ckpt_cancel {e['cc'] or '-'}, cut lines {sum(1 for q in e['cancel'] if q['cut'])})")
+            # per size: the switches themselves must show the checkpoint cancel (cut > 0 in their switch window); one
+            # cut line elsewhere (warm-up, another size) or an old K/V cancel line does not prove the mechanism there
+            for k in sorted({k for k in sizes if k >= BIG} | {k for k in REQ if k >= BIG}):
+                sx = ST.get((x, k)) or {"valid": 0, "proof": 0}
+                need = max(MIN_N, -(-int(MIN_PROOF * 100) * sx["valid"] // 100))
+                pf.append(f"{k // 1000}K {sx['proof']}/{sx['valid']}")
+                if sx["proof"] < need:
+                    inc.append(f"{k // 1000}K {x}: path proven in {sx['proof']}/{sx['valid']} valid switches (need {need}: "
+                               f">= {MIN_N} and >= {MIN_PROOF:.0%}; mechanism not shown at this size)")
         elif 1 in e["cc"] or any(q["cut"] for q in e["cancel"]):
             why.append(f"ckpt_cancel {e['cc']} / cut lines in an arm without STRATA_PARK_CKPT_CANCEL")
         for r in refs:
@@ -605,7 +759,7 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
         # (the sizes >= 64K the switch scenario was asked for count too: a size the deadline cut in every arm is
         # INCONCLUSIVE, not silently left out of the rule)
         big = sorted({k for k in sizes if k >= BIG} | {k for k in REQ if k >= BIG})
-        drops, inc, ns = [], [], []
+        drops, ns = [], []
         if not big:
             why.append("no switch size >= 64K measured")
         for k in big:                                # sample size: n valid switches with a switch cancel line, valid share
@@ -614,6 +768,9 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
                 ns.append(f"{k // 1000}K {y} {len(sy['sw'])}/{sy['valid']}/{sy['n']}")
                 if len(sy["sw"]) < MIN_N:
                     inc.append(f"{k // 1000}K {y}: {len(sy['sw'])} valid switches with a switch cancel line (< {MIN_N})")
+                ng = sum(1 for g in sy.get("gap") or [] if g is not None)
+                if ng < MIN_N:                       # the worst gap p90 needs its own sample, not the cancel lines'
+                    inc.append(f"{k // 1000}K {y}: {ng} valid switches with a worst gap (< {MIN_N})")
                 if sy["n"] and sy["valid"] / sy["n"] < MIN_VALID:
                     inc.append(f"{k // 1000}K {y}: valid {sy['valid']}/{sy['n']} (< {MIN_VALID:.0%})")
         for k in big:
@@ -623,7 +780,7 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
                 sr = ST.get((r, k))
                 pr = pct(sr["sw"], 50) if sr else None
                 if px is None or pr is None or pr <= 0:
-                    why.append(f"{k // 1000}K: no cancel_wait p50 ({x} {f(px)}, {r} {f(pr)})")
+                    miss.append(f"{k // 1000}K: no cancel_wait p50 ({x} {f(px)}, {r} {f(pr)})")
                     continue
                 q = 1 - px / pr
                 drops.append(f"{k // 1000}K {f(px)} vs {r} {f(pr)} ms ({q * 100:.0f} % drop)")
@@ -635,15 +792,21 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
         for r in refs:
             gr = pct([g for k in big for g in (ST.get((r, k)) or {}).get("gap", [])], 90)
             gaps.append(f"{r} {f(gr, 3)}")
-            if gx is None or gr is None or not gx < gr:
+            if gx is None or gr is None:
+                miss.append(f"worst gap p90 missing ({x} {f(gx, 3)} s, {r} {f(gr, 3)} s)")
+            elif not gx < gr:
                 why.append(f"worst gap p90 {f(gx, 3)} s not below {r} {f(gr, 3)} s")
         lw = []
         for i, nm in enumerate(names):
             v, b, hi = M[x][i][1], M[base][i][1] if base in M else None, M[x][i][2]
             if v is None or not b:
-                why.append(f"load {nm}: no data")
+                miss.append(f"load {nm}: no data ({x} {f(v, 2)}, {base} {f(b, 2)})")
                 continue
             q = v / b
+            if band[i] is None and rep and rep not in miss_ref:
+                # the planned three-way comparison needs the drift band: no substitute rule
+                miss.append(f"load {nm}: no {rep} value (no drift band)")
+                continue
             if band[i] is None:
                 mb = BAND_MIN.get(nm, min_band)
                 if (q < 1 - mb) if hi else (q > 1 + mb):
@@ -652,7 +815,9 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
                 lw.append(f"{nm} {q:.3f} (band {band[i]:.3f})")
         if lw:
             why.append("load worse than the band: " + ", ".join(lw))
-        if not why and inc:
+        if miss:
+            verdict = "INCONCLUSIVE (missing: " + "; ".join(miss + inc)[:600] + (("; also: " + "; ".join(why))[:400] if why else "") + ")"
+        elif not why and inc:
             verdict = "INCONCLUSIVE (" + "; ".join(inc)[:600] + ")"
         elif why:
             verdict = "not a candidate (" + "; ".join(why + inc)[:900] + ")"
@@ -665,10 +830,11 @@ def summary(d, arms, base, tag, min_band=0.02, out=print):
         L.append(f"==> decide {x}: cancel_wait p50 {'; '.join(drops) or '-'}; worst gap p90 (>=64K) {f(gx, 3)} s vs "
                  f"{', '.join(gaps) or '-'}; blocking waits p50/p90 (>=64K) {f(gp90(x, 'block', 50))}/{f(gp90(x, 'block'))} ms vs "
                  f"{', '.join(bref) or '-'}; "
-                 f"n (switch cancel lines / valid / switches) {', '.join(ns) or '-'}; {verdict}")
+                 f"n (switch cancel lines / valid / switches) {', '.join(ns) or '-'}"
+                 + (f"; path-proven switches (cut > 0 in the window / valid) {', '.join(pf)}" if pf else "") + f"; {verdict}")
     if "BOTH" in VD and "CANCEL" in VD:
         gb, gc = GX.get("BOTH"), GX.get("CANCEL")
-        g0, g2 = (gp90(base) if base in arms else None), (gp90(rep) if rep else None)
+        g0, g2 = (gp90(base) if base in arms else None), (gp90(rep_run) if rep_run else None)
         band = abs(g2 - g0) if g0 is not None and g2 is not None else None
         if band is None or gb is None or gc is None:
             bv = f"no claim (gap p90 BOTH {f(gb, 3)} / CANCEL {f(gc, 3)} s, band {f(band, 3)}: a repeat arm and both gaps needed)"
@@ -720,7 +886,7 @@ def self_test():
                     lines.append(f"strata serve: slot chain: settle_wait_ms={10 + i:.2f} slot=3")
                     rr.append({"conv": i % 2, "rep": i, "valid": i != 7, "switch_cancel_wait_ms": float(w),
                                "worst_gap_s": (w + (50 if x == "BASE2" else 40)) / 1000, "b_ttft_s": (w + 90) / 1000,
-                               "a_gap_med_pre_s": 0.007, "a_ckpts": 12,
+                               "a_gap_med_pre_s": 0.007, "a_ckpts": 12, "a_t_rel_b": [-0.5, 0.0, (w + 400) / 1000],
                                "a": {"sha": f"a{k}{i}"}, "b": {"sha": f"b{k}{i}"},
                                "lines": [{"kind": "cancel", "cancel_wait_ms": float(w), "capture_ms": w - 5.0, "complete": 0,
                                           "retain": 0, "cut": cut, "stages": 4, "ckpt_cancel": cc, "phase": "switch", "age_ms": 20.0},
@@ -790,9 +956,9 @@ def self_test():
             and "==> age class 50-100 ms CANCEL vs BASE: not hit in both" in txt,
             "class comparisons only for classes hit in both arms")
         chk("| CANCEL | pause T2 takes | 0 | 0 | 3 | 0 | 3 | 0 | 100-450 >600 |" in txt, "age histogram by source (pause T2 takes)")
-        chk("==> pause 64K 0.2 s CANCEL vs BASE (class 100-450 hit in both): T2 TTFT p50 0.340 vs 0.450 s, blocking waits p50 40.0 vs 150.0 ms" in txt
+        chk("==> pause 64K 0.2 s CANCEL vs BASE (class 100-450 hit in both; its !due pairs only, n 3 / 3): T2 TTFT p50 0.340 vs 0.450 s, blocking waits p50 40.0 vs 150.0 ms" in txt
             and "==> pause 64K 0.2 s DEFER vs BASE: no common !due class" in txt, "pause cells compared only on a common hit class")
-        chk("| 64K | CANCEL | 20 / 19 |" in txt and re.search(r"\| 64K \| CANCEL \| 20 / 19 \|([^|]*\|){8} 39\.0/46\.2 \(n 19\) \|", txt) is not None,
+        chk("| 64K | CANCEL | 20 / 19 |" in txt and re.search(r"\| 64K \| CANCEL \| 20 / 19 \| 19 \|([^|]*\|){8} 39\.0/46\.2 \(n 19\) \|", txt) is not None,
             "switch table: blocking waits (cancel + settle) per switch next to the worst gap")
         chk("blocking waits p50/p90 (>=64K)" in dl.get("CANCEL", ""), "decide line reports blocking waits")
         bl = [ln for ln in txt.splitlines() if ln.startswith("==> decide BOTH vs CANCEL")]
@@ -811,7 +977,7 @@ def self_test():
         buf = []
         summary(d, arms, "BASE", tag, out=buf.append)
         t3 = "\n".join(buf)
-        chk(any(ln.startswith("==> decide CANCEL") and "INCONCLUSIVE (128K CANCEL: 8 valid switches" in ln for ln in t3.splitlines()),
+        chk(any(ln.startswith("==> decide CANCEL") and "INCONCLUSIVE (" in ln and "128K CANCEL: 8 valid switches" in ln for ln in t3.splitlines()),
             "CANCEL with 8 valid switches at 128K -> INCONCLUSIVE")
         # 160K asked for (switch.json args) but measured in no arm (the deadline cut it everywhere): INCONCLUSIVE
         j = json.loads(keep)
@@ -838,6 +1004,179 @@ def self_test():
             bl = [ln for ln in buf[0].splitlines() if ln.startswith("==> decide BOTH vs CANCEL")]
             chk(len(bl) == 1 and bl[0].endswith(want), f"BOTH vs CANCEL with BOTH {dg * 1000:.0f} ms lower -> {want} ({bl})")
         bp.write_text(bkeep)
+        # (1) the window aborted after CANCEL: BASE2 planned, not run -> INCONCLUSIVE, never a candidate vs BASE alone
+        buf = []
+        summary(d, ["BASE", "CANCEL"], "BASE", tag, out=buf.append, planned=arms)
+        t4 = buf[0]
+        dc = [ln for ln in t4.splitlines() if ln.startswith("==> decide CANCEL")]
+        chk(len(dc) == 1 and "DEPLOY CANDIDATE" not in dc[0] and "INCONCLUSIVE (missing: reference BASE2 planned but not run" in dc[0]
+            and "==> validity BASE2: NOT RUN (planned" in t4, f"abort after CANCEL (BASE2 planned, not run) -> INCONCLUSIVE ({dc})")
+        buf = []
+        summary(d, ["BASE", "CANCEL"], "BASE", tag, out=buf.append)
+        chk(any(ln.startswith("==> decide CANCEL") and "DEPLOY CANDIDATE" in ln for ln in buf[0].splitlines()),
+            "BASE + CANCEL planned and run (no repeat planned): the substitute band rule stays allowed")
+        # (1) BASE2 ran but one of its load metrics is missing: no substitute rule -> INCONCLUSIVE
+        swp = d / "sweep.jsonl"
+        skeep = swp.read_text()
+        swp.write_text("".join(ln + "\n" for ln in skeep.splitlines() if not ('"t-BASE2-conc"' in ln and '"users": 12' in ln)))
+        buf = []
+        summary(d, arms, "BASE", tag, out=buf.append)
+        dc = [ln for ln in buf[0].splitlines() if ln.startswith("==> decide CANCEL")]
+        chk(len(dc) == 1 and "INCONCLUSIVE (missing: " in dc[0] and "load conc agg tok/s @12: no BASE2 value" in dc[0],
+            f"BASE2 without its conc @12 values -> INCONCLUSIVE ({dc})")
+        swp.write_text(skeep)
+        # (2) path proof per size: 128K switches without cut > 0 in their window (old K/V cancel lines), cut lines
+        # elsewhere in the arm -> that size INCONCLUSIVE for the mechanism; the gap stats stay over all valid switches
+        j = json.loads(keep)
+        for i, r in enumerate(j["sizes"]["128000"]["reps"]):
+            if i % 2:
+                for ln in r["lines"]:
+                    if ln["phase"] == "switch" and ln["kind"] == "cancel":
+                        ln["cut"] = 0
+        sp.write_text(json.dumps(j))
+        buf = []
+        summary(d, arms, "BASE", tag, out=buf.append)
+        dc = [ln for ln in buf[0].splitlines() if ln.startswith("==> decide CANCEL")]
+        chk(len(dc) == 1 and dc[0].endswith(")") and "; INCONCLUSIVE (128K CANCEL: path proven in 10/19 valid switches (need 16" in dc[0]
+            and "path-proven switches (cut > 0 in the window / valid) 64K 19/19, 128K 10/19" in dc[0]
+            and "| 128K | CANCEL | 20 / 19 | 10 |" in buf[0] and re.search(r"\| 128K \| CANCEL \| 20 / 19 \| 10 \|([^|]*\|){7} [\d.]+/[\d.]+ \(n 19\) \|", buf[0]),
+            f"128K with 10/19 path-proven switches -> INCONCLUSIVE at 128K, gaps over all 19 ({dc})")
+        sp.write_text(keep)
+        # (3) pause: due / other-class T2 pairs stay out of the class row, the overall median is printed apart
+        pj = json.loads(keep)
+        pj["sizes"]["64000"]["pause"] += [{"pause_s": 0.2, "valid": True, "take": "due", "from_live": False, "take_age_ms": None,
+                                           "take_block_ms": 900.0, "t2_ttft_s": 5.0} for _ in range(4)]
+        pj["sizes"]["64000"]["pause"] += [{"pause_s": 0.2, "valid": True, "take": "!due", "from_live": True, "take_age_ms": 30.0,
+                                           "take_cancel_wait_ms": 1.0, "take_block_ms": 800.0, "t2_ttft_s": 4.0}]
+        sp.write_text(json.dumps(pj))
+        buf = []
+        summary(d, arms, "BASE", tag, out=buf.append)
+        chk("==> pause 64K 0.2 s CANCEL vs BASE (class 100-450 hit in both; its !due pairs only, n 3 / 3): T2 TTFT p50 0.340 vs 0.450 s, "
+            "blocking waits p50 40.0 vs 150.0 ms" in buf[0]
+            and "==> pause 64K 0.2 s CANCEL vs BASE overall (every valid T2, any take, n 8 / 3): T2 TTFT p50 4.500 vs 0.450 s, blocking waits p50 850.0 vs 150.0 ms" in buf[0],
+            "pause class row over its !due pairs only (due / <50 pairs excluded), overall median apart")
+        sp.write_text(keep)
+        # adversarial: an errored BASE2 load value (0) is no 100 % drift band; CANCEL -40 % there -> not a candidate
+        swp.write_text("".join(json.dumps(dict(r, agg_out_tps=0.0) if r["label"] == "t-BASE2-conc" and r["users"] == 12 else
+                                          dict(r, agg_out_tps=r["agg_out_tps"] * 0.6) if r["label"] == "t-CANCEL-conc" and r["users"] == 12
+                                          else r) + "\n" for r in map(json.loads, skeep.splitlines())))
+        buf = []
+        summary(d, arms, "BASE", tag, out=buf.append)
+        dc = [ln for ln in buf[0].splitlines() if ln.startswith("==> decide CANCEL")]
+        chk(len(dc) == 1 and "DEPLOY CANDIDATE" not in dc[0] and "load conc agg tok/s @12: no BASE2 value" in dc[0],
+            f"BASE2 agg @12 = 0 (errored) -> no band, INCONCLUSIVE ({dc})")
+        swp.write_text(skeep)
+        # adversarial: a reference that ran but is not VALID -> INCONCLUSIVE (not 'not a candidate', not a candidate vs BASE)
+        (d / "rc_arm_BASE2").write_text("1\n")
+        buf = []
+        summary(d, arms, "BASE", tag, out=buf.append)
+        dc = [ln for ln in buf[0].splitlines() if ln.startswith("==> decide CANCEL")]
+        chk(len(dc) == 1 and "INCONCLUSIVE (missing: reference BASE2 run INVALID (rc 1)" in dc[0],
+            f"BASE2 rc 1 -> INCONCLUSIVE ({dc})")
+        (d / "rc_arm_BASE2").write_text("0\n")
+        # adversarial: worst gaps on only 3 switches per size (cancel lines on all) -> INCONCLUSIVE
+        j = json.loads(keep)
+        for sk in j["sizes"].values():
+            for r in sk["reps"]:
+                if r["rep"] > 2:
+                    r["worst_gap_s"] = None
+        sp.write_text(json.dumps(j))
+        buf = []
+        summary(d, arms, "BASE", tag, out=buf.append)
+        dc = [ln for ln in buf[0].splitlines() if ln.startswith("==> decide CANCEL")]
+        chk(len(dc) == 1 and "INCONCLUSIVE (" in dc[0] and "64K CANCEL: 3 valid switches with a worst gap (< 12)" in dc[0],
+            f"worst gap on 3 switches per size -> INCONCLUSIVE ({dc})")
+        sp.write_text(keep)
+        # adversarial: 128K missing in every arm's switch.json, no args there; --sizes names it -> INCONCLUSIVE
+        sk_all = {x: (d / x / "switch.json").read_text() for x in arms}
+        for x in arms:
+            j = json.loads(sk_all[x])
+            j["sizes"].pop("128000")
+            (d / x / "switch.json").write_text(json.dumps(j))
+        buf = []
+        summary(d, arms, "BASE", tag, out=buf.append, sizes_req=["64000", "128000", "32000"])
+        dc = [ln for ln in buf[0].splitlines() if ln.startswith("==> decide CANCEL")]
+        chk(len(dc) == 1 and "DEPLOY CANDIDATE" not in dc[0] and "128K: no cancel_wait p50" in dc[0],
+            f"128K asked for (--sizes), measured in no arm, no args -> no candidate ({dc})")
+        for x in arms:
+            (d / x / "switch.json").write_text(sk_all[x])
+        # (#23057) a switch whose B gave no text delta or whose A ended before B's first text is not valid, even when an
+        # older bench flagged it valid: 128K CANCEL with 9 B's without text (reps 0-8) and rep 19 A ended -> 10 valid
+        j = json.loads(keep)
+        for r in j["sizes"]["128000"]["reps"]:
+            if r["rep"] <= 8:
+                r["b_ttft_s"] = None
+            if r["rep"] == 19:
+                r["a_t_rel_b"] = [-0.5, 0.0, r["b_ttft_s"] - 0.01]
+        sp.write_text(json.dumps(j))
+        buf = []
+        summary(d, arms, "BASE", tag, out=buf.append)
+        dc = [ln for ln in buf[0].splitlines() if ln.startswith("==> decide CANCEL")]
+        chk("| 128K | CANCEL | 20 / 10 |" in buf[0] and len(dc) == 1 and "DEPLOY CANDIDATE" not in dc[0]
+            and "128K CANCEL: 10 valid switches with a switch cancel line (< 12)" in dc[0],
+            f"B without a text delta / A ended before B's first text -> not valid (20 / 10), INCONCLUSIVE ({dc})")
+        chk(sw_valid({"valid": True, "b_ttft_s": 0.3, "a_t_rel_b": [0.1, 0.5]})
+            and not sw_valid({"valid": True, "b_ttft_s": None, "a_t_rel_b": [0.1, 0.5]})
+            and not sw_valid({"valid": True, "b_ttft_s": 0.3, "a_t_rel_b": [0.1, 0.2]})
+            and not sw_valid({"valid": True, "b_ttft_s": 0.3, "a_t_rel_b": [0.1, 0.5], "b_delta": False})
+            and not sw_valid({"valid": False, "b_ttft_s": 0.3, "a_t_rel_b": [0.1, 0.5]}), "sw_valid cases")
+        sp.write_text(keep)
+        # (#23058) BASE gate: synthetic BASE (128K cancel_wait p50 310 ms, 19 valid switches with a switch cancel line per
+        # size, age 20 ms) passes; CANCEL's data (35 ms) fails; a too old switch age, a missing size, thresholds, no data
+        ok_, why_, info_ = base_gate(d / "BASE")
+        chk(ok_ and not why_ and "128K cancel_wait p50 310.0 ms" in info_, f"BASE gate passes synthetic BASE ({info_})")
+        ok_, why_, _ = base_gate(d / "CANCEL")
+        chk(not ok_ and why_ == ["128K switch-window cancel_wait p50 35.0 ms < 100 ms"], f"BASE gate fails at 35 ms ({why_})")
+        g = d / "gate"
+        g.mkdir()
+        bj = json.loads((d / "BASE" / "switch.json").read_text())
+        for sk in bj["sizes"].values():
+            for r in sk["reps"]:
+                for ln in r["lines"]:
+                    if ln["kind"] == "cancel" and ln["phase"] == "switch":
+                        ln["age_ms"] = 80.0
+        bj["args"] = {"sizes": "64000,128000,160000,32000"}
+        (g / "switch.json").write_text(json.dumps(bj))
+        ok_, why_, _ = base_gate(g)
+        chk(not ok_ and "switch-window age_ms p50 80.0 ms >= 50 ms (not the switch's < 50 ms class)" in why_
+            and "160K: 0 valid switches with a switch-window cancel line (< 12)" in why_ and len(why_) == 2,
+            f"BASE gate fails on age 80 ms and on 160K asked for but not measured ({why_})")
+        ok_, why_, _ = base_gate(d / "BASE", cw_min_ms=400.0)
+        ok2, _, _ = base_gate(d / "BASE", min_n=20)
+        ok3, why3, _ = base_gate(g, age_max_ms=0, cw_size=64000)
+        chk(not ok_ and not ok2 and not ok3 and why3 == ["160K: 0 valid switches with a switch-window cancel line (< 12)"],
+            f"BASE gate thresholds tunable (cancel_wait min 400 / n 20 fail; age check off) ({why_}, {why3})")
+        ok_, why_, _ = base_gate(d / "nope")
+        chk(not ok_ and "no switch.json" in why_[0], "BASE gate fails without switch.json")
+        # (owner) drift band cap: BASE2's mt wall 15 % off BASE -> reference too noisy -> INCONCLUSIVE; cap 20 % -> candidate
+        chk("==> drift band BASE2/BASE: max " in txt and "every decision metric within the cap INFO" in txt,
+            "drift band line within the cap (synthetic: ~3 %)")
+        mtp = d / "multiturn.jsonl"
+        mkeep = mtp.read_text()
+        mtp.write_text("".join(json.dumps(dict(r, wall_s=r["wall_s"] * 1.15) if r["label"] == "t-BASE2-mt" else r) + "\n"
+                               for r in map(json.loads, mkeep.splitlines())))
+        buf = []
+        summary(d, arms, "BASE", tag, out=buf.append)
+        dc = [ln for ln in buf[0].splitlines() if ln.startswith("==> decide CANCEL")]
+        chk(len(dc) == 1 and "INCONCLUSIVE (missing: reference too noisy: BASE/BASE2 band above 10 % in mt 16x3 wall s 1" in dc[0]
+            and "-> reference too noisy, every lever INCONCLUSIVE WARN" in buf[0], f"BASE2 mt wall +15 % -> INCONCLUSIVE ({dc})")
+        buf = []
+        summary(d, arms, "BASE", tag, out=buf.append, max_band=0.2)
+        chk(any(ln.startswith("==> decide CANCEL") and ln.endswith("DEPLOY CANDIDATE") for ln in buf[0].splitlines()),
+            "the same with --max-band 0.2 -> DEPLOY CANDIDATE (cap tunable)")
+        mtp.write_text(mkeep)
+        j = json.loads((d / "BASE2" / "switch.json").read_text())
+        b2keep = json.dumps(j)
+        for sk in j["sizes"].values():
+            for r in sk["reps"]:
+                r["worst_gap_s"] = round(r["worst_gap_s"] * 1.2, 4)
+        (d / "BASE2" / "switch.json").write_text(json.dumps(j))
+        buf = []
+        summary(d, arms, "BASE", tag, out=buf.append)
+        dc = [ln for ln in buf[0].splitlines() if ln.startswith("==> decide CANCEL")]
+        chk(len(dc) == 1 and "reference too noisy" in dc[0] and "worst gap p90 >=64K 2" in dc[0],
+            f"BASE2 worst gaps +20 % -> INCONCLUSIVE ({dc})")
+        (d / "BASE2" / "switch.json").write_text(b2keep)
         # PROD without any data: NO-DATA, not PASS (the l1a sanity rule is always PASS there)
         e2 = d / "empty"
         e2.mkdir()
@@ -865,16 +1204,38 @@ def main():
     ap.add_argument("cmd", nargs="?", choices=["summary"], default="summary")
     ap.add_argument("--dir", default="")
     ap.add_argument("--arms", default="BASE CANCEL DEFER BOTH BASE2")
+    ap.add_argument("--planned", default="", help="the arms the window planned (default: --arms); a planned "
+                    "<base>2 that did not run makes the decision INCONCLUSIVE")
+    ap.add_argument("--sizes", default="", help="the switch sizes the window asked for (comma list, as SW_SIZES); a "
+                    "size >= 64K measured in no arm stays in the rule (INCONCLUSIVE)")
     ap.add_argument("--base", default="BASE")
     ap.add_argument("--tag", default="")
     ap.add_argument("--min-band", type=float, default=0.02)
+    ap.add_argument("--max-band", type=float, default=0.10, help="drift band cap: a decision metric whose "
+                    "|<base>2 / <base> - 1| exceeds it makes every lever INCONCLUSIVE (reference too noisy)")
+    ap.add_argument("--base-gate", default="", metavar="ARMDIR", help="the early abort check after BASE on ARMDIR/switch.json: "
+                    "prints '==> BASE gate: PASS|FAIL ...', exit 0 pass / 1 fail")
+    ap.add_argument("--gate-cw-size", type=int, default=GATE["cw_size"])
+    ap.add_argument("--gate-cw-min-ms", type=float, default=GATE["cw_min_ms"])
+    ap.add_argument("--gate-min-n", type=int, default=GATE["min_n"])
+    ap.add_argument("--gate-age-max-ms", type=float, default=GATE["age_max_ms"], help="<= 0: no age check")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
+    if not all(math.isfinite(v) for v in (a.gate_cw_min_ms, a.gate_age_max_ms, a.max_band)):
+        ap.error("--gate-cw-min-ms / --gate-age-max-ms / --max-band must be finite (nan / inf would pass the BASE gate "
+                 "or the drift band cap vacuously)")
+    if a.base_gate:
+        ok, why, info = base_gate(a.base_gate, a.gate_cw_size, a.gate_cw_min_ms, a.gate_min_n, a.gate_age_max_ms)
+        print(f"==> BASE gate: PASS ({info})" if ok else f"==> BASE gate: FAIL: {'; '.join(why)} ({info})")
+        if not ok:
+            print("why: " + "; ".join(why))          # (window-l1a.sh: the reason for its log line and hub post)
+        return 0 if ok else 1
     if not a.dir:
         ap.error("--dir is needed")
-    return summary(a.dir, a.arms.split(), a.base, a.tag, a.min_band)
+    return summary(a.dir, a.arms.split(), a.base, a.tag, a.min_band, planned=a.planned.split() or None,
+                   sizes_req=[q for q in a.sizes.split(",") if q.strip()], max_band=a.max_band)
 
 
 if __name__ == "__main__":
