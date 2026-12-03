@@ -52,19 +52,22 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True)
     ap.add_argument("--reps", type=int, default=3)
-    ap.add_argument("--ctx", type=int, default=7000, help="filler words in the first user message")
+    ap.add_argument("--ctx", default="7000", help="filler words in the first user message; several: 7500,11000,14500")
     ap.add_argument("--answer", type=int, default=2500, help="max_tokens of the thinking answer")
+    ap.add_argument("--allow-production", action="store_true",
+                    help="allow port 8090 (only with the owner's explicit OK; light load: one request at a time)")
     a = ap.parse_args()
-    if a.url.rstrip("/").endswith(":8090"):
+    if a.url.rstrip("/").endswith(":8090") and not a.allow_production:
         raise SystemExit("warmup_probe: refuses production's port 8090 (test servers run on 127.0.0.1:8091)")
     run = f"wp{int(time.time())}"
     rows = []
-    for rep in range(a.reps):
+    for ctx in [int(x) for x in str(a.ctx).split(",")]:
+      for rep in range(a.reps):
         for variant in ("A", "B"):
-            seed = f"{run}/{variant}/{rep}"
+            seed = f"{run}/{ctx}/{variant}/{rep}"
             msgs = [{"role": "system", "content": f"[{seed}] You are a helpful assistant."},
-                    {"role": "user", "content": "Here is a long note:\n" + filler(seed, a.ctx) +
-                     "\n\nWrite a detailed essay of about 900 words on why rivers shape cities. Think first."}]
+                    {"role": "user", "content": "Here is a long note:\n" + filler(seed, ctx) +
+                     "\n\nThink only briefly, then write an essay of about 700 words on why rivers shape cities."}]
             ans = call(a.url, msgs, a.answer, True)
             hist = msgs + [{"role": "assistant", "content": ans["content"]}]   # the thoughts are dropped
             warm = None
@@ -72,18 +75,23 @@ def main():
                 warm = call(a.url, hist, 1, False)
             follow = call(a.url, hist + [{"role": "user", "content": "Danke! Fasse es in einem Satz zusammen."}], 40, False)
             p, c = tokens(follow["usage"])
-            row = {"rep": rep, "variant": variant, "answer_tokens": (ans["usage"] or {}).get("completion_tokens"),
+            row = {"ctx": ctx, "valid": len(ans["content"]) > 200, "rep": rep, "variant": variant, "answer_tokens": (ans["usage"] or {}).get("completion_tokens"),
                    "answer_chars": len(ans["content"]), "reasoning_chars": len(ans["reasoning"]),
                    "warm_s": round(warm["dur"], 2) if warm else None, "warm_cached": tokens(warm["usage"])[1] if warm else None,
                    "follow_prompt": p, "follow_cached": c, "follow_new": (p - c) if p is not None and c is not None else None,
                    "follow_ttft": round(follow["ttft"] or -1, 3), "follow_dur": round(follow["dur"], 3)}
             rows.append(row)
             print(json.dumps(row), flush=True)
-    for v in ("A", "B"):
-        r = [x for x in rows if x["variant"] == v]
-        tt = sorted(x["follow_ttft"] for x in r)
-        nw = sorted(x["follow_new"] or 0 for x in r)
-        print(f"{v}: follow-up TTFT median {tt[len(tt)//2]:.3f} s (all {tt}), new tokens median {nw[len(nw)//2]} (all {nw})")
+    for ctx in sorted({x["ctx"] for x in rows}):
+        for v in ("A", "B"):
+            r = [x for x in rows if x["variant"] == v and x["ctx"] == ctx and x["valid"]]
+            if not r:
+                print(f"ctx {ctx} {v}: no valid rep (the answer had no content)")
+                continue
+            tt = sorted(x["follow_ttft"] for x in r)
+            nw = sorted(x["follow_new"] or 0 for x in r)
+            pr = r[0]["follow_prompt"]
+            print(f"ctx {ctx} {v}: follow-up prompt ~{pr}, TTFT median {tt[len(tt)//2]:.3f} s (all {tt}), new tokens {nw}")
 
 
 if __name__ == "__main__":
