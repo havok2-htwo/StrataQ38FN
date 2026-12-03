@@ -154,16 +154,17 @@ Quellen für die Logwerte:
 - /media/raid0/StrataQ38FN/Strata/strata-unsloth-ud-iq4_xs.log
 - /tmp/claude-1000/-media-raid0-StrataQ38FN/df6f912b-85ff-4ff0-b40e-51d7d6e125ed/scratchpad/ovr-pi.txt
 - /tmp/claude-1000/-media-raid0-StrataQ38FN/df6f912b-85ff-4ff0-b40e-51d7d6e125ed/scratchpad/pipe-lines.txt
-## Nachtrag 2026-12-03: Ergebnis P0 (TESTLOG #107)
+## Nachtrag 2026-12-03: Ergebnis P0 (TESTLOG #107, korrigiert nach der Thread-Analyse)
 
-Die Annahme in §2A („Decode verhungert, weil Prefill-Kernel die SMs halten“) stimmt **nur zum kleinen Teil**. Gemessen mit nsys (alle Arme bei 280 W):
+- **Engpass ist Pipeline-Stufe 0 auf GPU0** (14 Schichten, die anderen 12/11/11; schon allein ~95 % ausgelastet). Neben einem Read dauert jedes Decode-Fenster auf Stufe 0 2–3× so lange, weil seine kurzen Kernel hinter Prefill-Kerneln warten (keine Präemption).
+- GPU1–3 sind 19–30 % leer: eine Pipeline-Blase hinter GPU0, keine späten Host-Starts. Die erste Lesart („Host startet 50× seltener“) war ein Vergleich gegen den Lane-Pfad. Bei gleichem Pfad liegt der Startabstand allein bei 1,0 ms und neben dem Read bei 1,7 ms, der Decode-Thread schläft nur.
+- SM-Teilung ×1,2–1,4, PCIe ~10 %, Spec-Lanes ~10 Punkte.
+- Host-Fix (`STRATA_OVERLAP_PUMP_FAST`, Engine 49bec145): nur geschätzt +1–2 %.
 
-- **Hauptursache ist die Host-Seite.** Während eines überlappten 100K-Reads sind die GPUs ca. 19 % der Zeit leer, ohne dass irgendetwas gestartet wurde. Der Decode-Thread startet seine Graphen allein alle ~24 µs, neben dem Read nur alle 1,2–1,7 ms (ca. 50× seltener).
-- **Zweitens Queueing:** Decode-Starts warten zu 96–98 % hinter Prefill-Kerneln, die schon auf der GPU liegen, weil sie nicht unterbrochen werden. PRIO=1 hilft: Decode 33 → 41 %, Read −17 %.
-- **SM-Teilung ist nachrangig:** Decode-Kernel brauchen neben Prefill nur 1,2–1,4× so lange.
-- **Kein Problem:** PCIe (~10 %) und die Spec-Lanes.
-- **Floor/Pacing (P1) ist deshalb der falsche Hebel.** Er schenkt Leerlauf, den der Host nicht füllt: Bei f = 0,5 steigt die Leerzeit ohne gestartete Arbeit auf 29 %.
-
-**Konsequenz für den Plan:**
-- **P1 neu:** Host-Startkadenz der Decode-Fenster neben dem Read reparieren (Branch g3-212-q50-p2host) plus Stream-Priorität. P2 (Layer-Slices) entfällt voraussichtlich.
-- **P3/P4 bleiben,** der Decode-Teil wird aber billiger als in §4 geschätzt, weil die GPU ohnehin Leerlauf hat.
+**Konsequenz:**
+- Der Floor ist der falsche Hebel.
+- Echte Hebel:
+  1. Stream-Priorität (PRIO=1, gemessen Decode 33 → 41 %, Read −17 %).
+  2. Layer-Split entlasten (z. B. 13,25,37), hilft Read und Decode.
+  3. Mehr Zeilen pro Decode-Fenster, d. h. Slots in weniger Gruppen packen; heute 1 Zeile pro Fenster.
+- Für P3/P4 heißt das: Stufe 0 ist die Ressource, die sich Reads und Decode teilen. Die Planung pro Chunk muss Stufe-0-Zeit verteilen.
