@@ -102,6 +102,7 @@ SPLIT_MIN_FREE_MIB=${SPLIT_MIN_FREE_MIB:-1100}               # boot gate: VRAM f
 CAPTURE_FLOOR_MIB=${CAPTURE_FLOOR_MIB:-900}                  # strict gate: lowest graph-capture free line at boot
 LOAD_FLOOR_MIB=${LOAD_FLOOR_MIB:-900}                        # strict gate: load-phase min free per GPU (power-load.csv)
 KILL_GRACE=${KILL_GRACE:-150}                                # timeout -k 120 + bench_down: kept off NEW2's time
+S1_WARM_TOK=${S1_WARM_TOK:-160000}; S1_MID_TOK=${S1_MID_TOK:-164000}; SPLIT2_SCEN=${SPLIT2_SCEN:-s2}
 LEVELS16=1,2,4,8,12,16                                          # #101/#102's short levels (window-212.sh)
 SCEN=${SCEN:-ident s1 s2 s2x8 s3}                            # perf3_bench scenarios per arm (as window 1)
 BG2_SCEN=${BG2_SCEN:-ident s2 s2x8}                          # BG2: only s2 / s2x8 during-read numbers matter
@@ -450,7 +451,7 @@ print(f"==> {a}: temperature first/max C, SM MHz min/median: " + (" ".join(f"G{i
     return $rc; }
 export -f tup bench_cg rss_peak bench_reclaim smi_rows mark gate_fix gate_fail srv_up arm_run sc_run fits inl arm_scen sc_est sc_cap
 export PY PB PB2 DS WP SMOKE UPJ L OUT TIER TPORT TAG MEMMAX PROD_LIMITS LEVELS16 SPLIT_MIN_FREE_MIB SMIQ SRV_START_S SCEN \
-    BG2_SCEN LOAD16_ARMS BDROP_ARMS SMOKE_ARMS WARMUP_ARMS CAPTURE_FLOOR_MIB LOAD_FLOOR_MIB MODEL
+    BG2_SCEN LOAD16_ARMS BDROP_ARMS SMOKE_ARMS WARMUP_ARMS CAPTURE_FLOOR_MIB LOAD_FLOOR_MIB MODEL S1_WARM_TOK S1_MID_TOK SPLIT2_SCEN
 
 # ---- after the window (no GPU, production serving again): identity, tables -------------------------------------------------
 # load16 <sweep.jsonl> <multiturn.jsonl> <dir> <arms> <base> <tag> <short label suffix> <join path pattern>: the #101/#102
@@ -880,7 +881,7 @@ case " $RUN_ARMS " in *" NEW2 "*) ;; *) log "note: no NEW2 arm - no drift band, 
 for a in $RUN_ARMS; do cfg_line "$a"; done
 NEED_S=180; for a in $RUN_ARMS; do NEED_S=$(( NEED_S + $(arm_est "$a") )); done
 # the time kept for NEW2 while another arm decides whether it still fits
-keep_for() { case " $RUN_ARMS " in *" NEW2 "*) [ "$1" != NEW2 ] && [ ! -e "$OUT/rc_arm_NEW2" ] && { arm_est NEW2; return; } ;; esac; echo 0; }
+keep_for() { local k; for k in NEW2 SPLIT2; do case " $RUN_ARMS " in *" $k "*) [ "$1" != $k ] && [ ! -e "$OUT/rc_arm_$k" ] && { arm_est $k; return; } ;; esac; done; echo 0; }
 BUDGET_S=$(( WINDOW_S - RESERVE ))
 BUDGET_MSG="budget: arms + stop/restart ~$(( NEED_S / 60 )) min ($NEED_S s) of $(( BUDGET_S / 60 )) min for arm starts (WINDOW_S $WINDOW_S - RESERVE $RESERVE), slack $(( (BUDGET_S - NEED_S) / 60 )) min ($(( BUDGET_S - NEED_S )) s); per arm: $(for a in $RUN_ARMS; do printf '%s %d s (~%d min), ' "$a" "$(arm_est "$a")" $(( ($(arm_est "$a") + 30) / 60 )); done | sed 's/, $//')"
 if [ "$NEED_S" -gt "$BUDGET_S" ]; then
