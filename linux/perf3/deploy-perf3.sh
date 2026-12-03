@@ -42,7 +42,7 @@ REF_WIN=${REF_WIN:-$L/results/decide2-window-20261203-031250}
 SMOKE=$L/v31_smoke.py; VPY=$R/Strata/.venv/bin/python
 HUB=http://192.168.20.119:7420/api/threads/12/messages
 HEALTH_S=${HEALTH_S:-360}; MIN_FREE_MIB=${MIN_FREE_MIB:-1100}; CAPTURE_FLOOR_MIB=${CAPTURE_FLOOR_MIB:-900}
-WATCH_MIN=10; MODE=deploy; PRIO1=0; DRY=0; DETACH=0; FOREGROUND=0; CHILD_ARGS=()
+WATCH_MIN=15; MODE=deploy; PRIO1=0; DRY=0; DETACH=0; FOREGROUND=0; CHILD_ARGS=()
 DEPLOY_UNIT=strata-deploy-perf3
 while [ $# -gt 0 ]; do
     case $1 in
@@ -61,7 +61,8 @@ done
 REF_ARM=SPLIT; [ "$PRIO1" = 1 ] && REF_ARM=PRIO1S
 TS=${DEPLOY_TS:-$(date +%Y%m%d-%H%M%S)}
 # --detach: re-launch as a transient user unit (no terminal, no SIGHUP); TimeoutStopSec covers a 900 s rollback load
-if [ "$DETACH" = 1 ] && [ "$DRY" = 0 ] && [ -z "${INVOCATION_ID:-}" ]; then
+in_unit() { grep -qE "/$DEPLOY_UNIT[.]service\$" /proc/$$/cgroup 2>/dev/null; }   # INVOCATION_ID is set in IDE shells too (Fable-5.2)
+if [ "$DETACH" = 1 ] && [ "$DRY" = 0 ] && ! in_unit; then
     if systemctl --user is-active -q "$DEPLOY_UNIT"; then echo "$DEPLOY_UNIT is already running"; exit 1; fi
     systemctl --user reset-failed "$DEPLOY_UNIT" 2>/dev/null || true
     systemd-run --user --unit="$DEPLOY_UNIT" --collect -p TimeoutStopSec=1200 --setenv=DEPLOY_TS="$TS" \
@@ -71,12 +72,12 @@ if [ "$DETACH" = 1 ] && [ "$DRY" = 0 ] && [ -z "${INVOCATION_ID:-}" ]; then
     echo "abort (rolls back): systemctl --user kill -s INT --kill-whom=main $DEPLOY_UNIT"
     exit 0
 fi
-if [ "$MODE" = deploy ] && [ "$DRY" = 0 ] && [ -z "${INVOCATION_ID:-}" ] && [ "$FOREGROUND" = 0 ]; then
+if [ "$MODE" = deploy ] && [ "$DRY" = 0 ] && ! in_unit && [ "$FOREGROUND" = 0 ]; then
     echo "refusing a real deploy in a terminal: use --detach (recommended) or --foreground (the run then"
     echo "ignores SIGHUP, but Ctrl-C rolls back)"; exit 2
 fi
 if [ "$DRY" = 1 ]; then TMPD=$(mktemp -d "${TMPDIR:-/tmp}/deploy-perf3-dry.XXXXXX"); LOGF=$TMPD/deploy-perf3-$TS.log; NEWCFG=$TMPD/$TARGET
-else LOGF=$L/results/deploy-perf3-$TS.log; NEWCFG=$C/$TARGET; fi
+else LOGF=$L/results/deploy-perf3-$TS.log; NEWCFG=$C/$TARGET.new; fi   # renamed onto $TARGET only at the switch
 # the logger must survive a group Ctrl-C / HUP / TERM, or the rollback dies on its first log line (SIGPIPE)
 trap '' PIPE
 exec > >(trap '' INT TERM HUP; exec tee -a "$LOGF") 2>&1
@@ -192,12 +193,15 @@ switch_to() {   # switch_to <commit> <config> <dropin 0|1>: stop, checkout, reli
     local rc=0     # every step runs (a rollback must still relink and start); 1 when any step failed
     log "stop strata.service"; systemctl --user stop strata.service || { log "stop failed"; rc=1; }
     log "server $SRV: checkout --detach $1"; git -C "$SRV" checkout -q --detach "$1" || { log "checkout $1 FAILED"; rc=1; }
+    if [ "$2" = "$TARGET" ] && [ -s "$C/$TARGET.new" ]; then mv -f "$C/$TARGET.new" "$C/$TARGET" || { log "rename of $TARGET.new FAILED"; rc=1; }; fi
     log "production.json -> $2"; ln -sfn "$2" "$C/production.json" || { log "relink FAILED"; rc=1; }
     if [ "$3" = 1 ]; then install -m 0644 "$DROPIN_SRC" "$DROPIN" || { log "drop-in install FAILED"; rc=1; }
         log "drop-in $DROPIN: $(grep -h '^Environment=' "$DROPIN" 2>/dev/null | tr '\n' ' ')"
     else rm -f "$DROPIN" || rc=1; log "drop-in $DROPIN removed"; fi
     systemctl --user daemon-reload || { log "daemon-reload FAILED"; rc=1; }
     log "unit env now: $(systemctl --user show strata.service -p Environment --value)"
+    if [ "$3" = 1 ]; then systemctl --user show strata.service -p Environment --value | grep -qw 'STRATA_YIELD_BY_EST=1' \
+        || { log "GATE: STRATA_YIELD_BY_EST=1 is not in the unit env after daemon-reload"; rc=1; }; fi
     log "start strata.service"; systemctl --user start strata.service || { log "start FAILED"; rc=1; }
     return $rc; }
 ROLLING=0; DEPLOYING=0
