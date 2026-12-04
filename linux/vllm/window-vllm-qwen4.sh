@@ -66,7 +66,7 @@ HFC=/media/raid0/Models; MODEL_ID=Qwen/Qwen4-35B-A3B-FP8; SNAP=4d35041fcd017a560
 MDIR=$HFC/models--Qwen--Qwen4-35B-A3B-FP8; SNAPDIR=$MDIR/snapshots/$SNAP
 SERVED=qwen4-35b-a3b; CUDA_DIR=/usr/local/cuda-13.0
 WUNIT=strata-window-vllmq4; RUNIT=vllmq4-restore; GUNIT=vllmq4-guard; VUNIT=vllm-qwen4
-TUNABLES="ARMS WINDOW_S RESERVE READY_S LATEST_END EARLIEST_START POWER_WANT MAX_MODEL_LEN MAX_NUM_SEQS GPU_UTIL EXTRA_ARGS EAGER_FALLBACK MTP_SPEC DECODE_LEVELS DECODE_TOKENS DECODE_ROUNDS PREFILL_SIZES PREFILL_REPS START_AVAIL_GIB MIN_AVAIL_GIB MAX_TEMP_C HOT_S VLLM_MEMMAX PROD_LOAD_S"
+TUNABLES="DECODE_STEP_S ARMS WINDOW_S RESERVE READY_S LATEST_END EARLIEST_START POWER_WANT MAX_MODEL_LEN MAX_NUM_SEQS GPU_UTIL EXTRA_ARGS EAGER_FALLBACK MTP_SPEC DECODE_LEVELS DECODE_TOKENS DECODE_ROUNDS PREFILL_SIZES PREFILL_REPS START_AVAIL_GIB MIN_AVAIL_GIB MAX_TEMP_C HOT_S VLLM_MEMMAX PROD_LOAD_S"
 
 MODE=run; ARM_AT=
 while [ $# -gt 0 ]; do
@@ -408,7 +408,7 @@ run_arm() { local a=$1 d=$OUT/$1 e=0 left rc dl
     arm_json "$a" "ready_s=$READY_AFTER" "eager=$([ $e = 1 ] && echo true || echo false)" "smi_ready=\"$(vram)\""
     dl=$(( ABORT_TS - 10 ))
     step smoke "$a" 600 "$BPY" -I -B "$BENCH" smoke --url "$TURL" --model "$SERVED" --deadline "$dl" --out "$d/smoke.json"
-    step decode "$a" 900 "$BPY" -I -B "$BENCH" decode --url "$TURL" --model "$SERVED" --deadline "$dl" --levels "$DECODE_LEVELS" \
+    step decode "$a" ${DECODE_STEP_S:-1800} "$BPY" -I -B "$BENCH" decode --url "$TURL" --model "$SERVED" --deadline "$dl" --levels "$DECODE_LEVELS" \
         --max-tokens "$DECODE_TOKENS" --rounds "$DECODE_ROUNDS" --out "$d/decode.json"
     step prefill "$a" 900 "$BPY" -I -B "$BENCH" prefill --url "$TURL" --model "$SERVED" --deadline "$dl" --sizes "$PREFILL_SIZES" \
         --reps "$PREFILL_REPS" --out "$d/prefill.json"
