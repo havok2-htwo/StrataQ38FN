@@ -1,0 +1,31 @@
+From 6e54504a427a6452f5dc005b0c5f2d6bde40545e Mon Sep 17 00:00:00 2001
+From: havok2-htwo <havok2-htwo@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 00:15:24 +0100
+Subject: [PATCH 3/3] perf3 L5: with the switch on, refuse a checkpoint whose
+ stage parts have another length (Gemini-Neon #23485)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/program/generate.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index b4f44718..3a3af010 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -16271,6 +16271,12 @@ int main(int argc, char** argv) {
+             conversations.take_reuse();
+             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
+             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
++            // L5 (Gemini-Neon #23485): the restore derives the pooled row and ple_prev from each part's ids,
++            // so a part whose ids differ from the checkpoint's would restore another position.  Only checked
++            // with the switch on, so the default path stays exactly today's.
++            if (at != nullptr && slot_giveback_direct)
++                for (const auto& part : at->stage_parts)
++                    if (part.ids.size() != at->ids.size()) { e = "a checkpoint stage part of another length"; return false; }
+ #if defined(STRATA_GPU_METAL)
+             if (!strata::metal_engine::window_slot_copy_main(false, b, upto, at != nullptr, e)) return false;
+             return at == nullptr || strata::core::conversation_checkpoint_restore(*at, ss, g, e);   // (the checkpoint's running state)
+-- 
+2.43.0
+

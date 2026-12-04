@@ -1,0 +1,152 @@
+From f7f28ebcbf9299d1a4263b9ca8a248f4e14cc317 Mon Sep 17 00:00:00 2001
+From: havok2-htwo <havok2-htwo@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 00:13:18 +0100
+Subject: [PATCH 2/3] perf3 L5 review fixes: give-back log fields, startup
+ line, verify independent of STRATA_PARK_ASYNC
+
+- path= now separates the L5-affected give-backs: direct-ckpt / host-ckpt / host-ckpt-after-verify-err from a
+  checkpoint, direct / host for a give-back of all the slot holds (unchanged by L5)
+- verify_ms= on the give-back line when STRATA_SLOT_GIVEBACK_VERIFY ran (copy_ms stays the copy alone; the total
+  "in X ms" includes verify - timing arms run without verify)
+- one startup line when STRATA_SLOT_GIVEBACK_DIRECT is set: its value, verify, slot copy direct - or "ignored:
+  STRATA_SLOT_COPY_DIRECT is off"
+- giveback_verify's slot save goes through the ConversationCapture overload (own_copies: straight copies on this
+  thread), never into STRATA_PARK_ASYNC's process-wide stage / VRAM slots, so it reads only whatever park is begun
+- comments describe VERIFY as a post-copy integrity check (K/V vs the host path's save of the slot; running state vs
+  the checkpoint part the restore read), not an independent re-run of the host path
+
+Unset STRATA_SLOT_GIVEBACK_DIRECT: no new output, code path as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/program/generate.cpp | 63 ++++++++++++++++++++++++++++++----------
+ 1 file changed, 48 insertions(+), 15 deletions(-)
+
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index b2789fb9..b4f44718 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -16095,9 +16095,13 @@ int main(int argc, char** argv) {
+         // device to device instead of the host image round trip (~100 ms + 9 ms/ktok).  The same bytes into the same
+         // places in the same order (conversation_kv_copy is conversation_kv_save + conversation_kv_restore without the
+         // image).  Default 0: the host path, as before.
+-        // STRATA_SLOT_GIVEBACK_VERIFY=1 (with it): after such a copy, the host path's save of each slot K/V layer is
+-        // compared with the main session's bytes and the checkpoint with its running state ('giveback verify: ok/ERR');
+-        // on ERR the host path runs, so the request goes on from today's state.
++        // STRATA_SLOT_GIVEBACK_VERIFY=1 (with it): a post-copy integrity check, not a second run of the host path -
++        // after such a copy, each slot K/V layer saved as the host path saves it is compared with the main session's
++        // bytes (the host path is that save restored, so equal bytes = the host path's result), and the main
++        // session's running state with the checkpoint part the restore read (it shows that nothing after the restore
++        // overwrote it; the part's choice is the host path's own expression, not checked independently)
++        // ('giveback verify: ok/ERR'); on ERR the host path runs, so the request goes on from today's state.  Costs
++        // about a host-path round trip plus the compares: a timing arm runs without it (verify_ms= on the line).
+         // The variable set at all (also =0) adds path= / copy_ms= to the give-back line (the A/B's arms log alike).
+         static const bool slot_giveback_direct = [] {
+             const char* v = std::getenv("STRATA_SLOT_GIVEBACK_DIRECT");
+@@ -16108,9 +16112,25 @@ int main(int argc, char** argv) {
+             return v != nullptr && v[0] != '\0' && v[0] != '0';
+         }();
+         static const bool slot_giveback_log = std::getenv("STRATA_SLOT_GIVEBACK_DIRECT") != nullptr;
+-        // the last copy_from_slot's path ("direct" or "host") and its session copy's time (the give-back line's)
++        // once at startup, with the variable set: whether it takes effect (it needs STRATA_SLOT_COPY_DIRECT too)
++        static const bool slot_giveback_said = [] {
++            if (!slot_giveback_log) return false;
++            if (slot_giveback_direct && !slot_copy_direct)
++                std::fprintf(stderr, "strata batch: STRATA_SLOT_GIVEBACK_DIRECT=1 ignored: STRATA_SLOT_COPY_DIRECT is "
++                                     "off (give-backs from a checkpoint take the host path)\n");
++            else
++                std::fprintf(stderr, "strata batch: STRATA_SLOT_GIVEBACK_DIRECT=%d (verify=%d, slot copy direct=%d)\n",
++                             slot_giveback_direct ? 1 : 0, slot_giveback_direct && slot_giveback_verify ? 1 : 0,
++                             slot_copy_direct ? 1 : 0);
++            return true;
++        }();
++        (void) slot_giveback_said;
++        // the last copy_from_slot's path and its session copy's time (the give-back line's): "direct" / "host" for a
++        // give-back of all the slot holds (no checkpoint: not what L5 changes), "direct-ckpt" / "host-ckpt" from a
++        // checkpoint (`at`), "host-ckpt-after-verify-err"; verify_ms < 0: no verify ran
+         const char* giveback_path = "host";
+         double giveback_copy_ms = 0;
++        double giveback_verify_ms = -1;
+         // --vision with --batch: queue the copy of the main region of device k's M-RoPE table (the admitted request's
+         // positions, the decode tail included: the whole region) into slot b's region, on the device's default stream.
+         // The callers synchronise the device after it (each device's last cudaDeviceSynchronize, or sync_all), so it
+@@ -16285,10 +16305,13 @@ int main(int argc, char** argv) {
+             }
+             return true;
+             };
+-            // STRATA_SLOT_GIVEBACK_VERIFY: the direct copy from `at` against the host path - per stage the checkpoint's
+-            // running state in the main session, and per QSA layer the slot's K/V saved as the host path saves it
+-            // (into a scratch image) against the main session's bytes (conversation_kv_verify: the authoritative
+-            // pools and a ring's resident pages).  Reads only.  false: a difference (logged), or a read that failed.
++            // STRATA_SLOT_GIVEBACK_VERIFY: a post-copy integrity check of the direct copy from `at` - per stage the
++            // main session's running state against the checkpoint part the restore read, and per QSA layer the slot's
++            // K/V saved as the host path saves it (into a scratch image) against the main session's bytes
++            // (conversation_kv_verify: the authoritative pools and a ring's resident pages).  The save goes through
++            // the capture overload (own_copies: straight copies on this thread), never into STRATA_PARK_ASYNC's
++            // process-wide stage or VRAM slots, so it reads only whatever park state is begun.  false: a difference
++            // (logged), or a read that failed.
+             auto giveback_verify = [&]() -> bool {   // (slot b, from `at`, cells [0, upto))
+                 const ConvCheckpoint& c = *at;
+                 const auto v0 = Clock::now();
+@@ -16305,10 +16328,13 @@ int main(int argc, char** argv) {
+                         ok = false;
+                         break;
+                     }
++                    strata::core::ConversationCapture plain_own;   // (straight copies, this thread's only)
++                    plain_own.own_copies = true;
+                     for (int64_t j = 0; ok && j < from.qsa_alloc; ++j, ++layers) {
+                         strata::core::ConversationKv img;
+                         uint64_t fp = 0;
+-                        if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, ve) ||
++                        if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, ve,
++                                                                0, nullptr, plain_own) ||
+                             cudaDeviceSynchronize() != cudaSuccess ||
+                             !strata::core::conversation_kv_verify(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, fp, ve)) {
+                             ve = "stage " + std::to_string(k) + " layer " + std::to_string(j) + ": " +
+@@ -16319,6 +16345,7 @@ int main(int argc, char** argv) {
+                 }
+                 (void) cudaGetLastError();
+                 const double vms = std::chrono::duration<double, std::milli>(Clock::now() - v0).count();
++                giveback_verify_ms = vms;
+                 if (ok)
+                     std::fprintf(stderr, "strata batch: giveback verify: ok slot %d tokens %lld stages %zu layers %zu "
+                                          "(%.1f ms)\n", b, (long long) upto, bslot_ss.size(), layers, vms);
+@@ -16330,12 +16357,13 @@ int main(int argc, char** argv) {
+             const auto c0 = Clock::now();
+             // STRATA_SLOT_GIVEBACK_DIRECT: a checkpoint's give-back through the device copy too (`at`'s ids: upto)
+             const bool direct = slot_copy_direct && (at == nullptr || slot_giveback_direct);
+-            giveback_path = direct ? "direct" : "host";
++            giveback_path = at != nullptr ? (direct ? "direct-ckpt" : "host-ckpt") : (direct ? "direct" : "host");
++            giveback_verify_ms = -1;
+             if (direct) {
+                 if (!direct_slot_copy(false, b, at != nullptr ? at->ids : bs[(size_t) b].ids, e, false, at)) return false;
+                 giveback_copy_ms = std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
+                 if (at != nullptr && slot_giveback_verify && !giveback_verify()) {
+-                    giveback_path = "host-after-verify-err";   // (copy_ms stays the direct copy's)
++                    giveback_path = "host-ckpt-after-verify-err";   // (copy_ms stays the direct copy's)
+                     if (!host_from_slot()) return false;
+                 }
+             } else {
+@@ -20213,10 +20241,15 @@ int main(int argc, char** argv) {
+                         std::snprintf(what, sizeof what, "%s", slot_ck_chain ? "a checkpoint of its chain" :
+                                       slot_ck != nullptr ? "its turn checkpoint" : "all it holds");
+                     // STRATA_SLOT_GIVEBACK_DIRECT set (any value): which path copied the sessions and in how long
+-                    // (copy_from_slot's session copy alone; the drafters' copies and a verify's time are not in it)
+-                    char how[80] = "";
+-                    if (slot_giveback_log)
+-                        std::snprintf(how, sizeof how, " path=%s copy_ms=%.1f", giveback_path, giveback_copy_ms);
++                    // (copy_ms: copy_from_slot's session copy alone - the drafters' copies and a verify are not in it,
++                    // the total "in X ms" has both; the A/B compares copy_ms of the -ckpt paths, from runs without
++                    // verify).  verify_ms: STRATA_SLOT_GIVEBACK_VERIFY's check alone (not a host path after an ERR)
++                    char how[112] = "";
++                    if (slot_giveback_log) {
++                        const int n = std::snprintf(how, sizeof how, " path=%s copy_ms=%.1f", giveback_path, giveback_copy_ms);
++                        if (giveback_verify_ms >= 0 && n > 0 && (size_t) n < sizeof how)
++                            std::snprintf(how + n, sizeof how - (size_t) n, " verify_ms=%.1f", giveback_verify_ms);
++                    }
+                     std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
+                                  "%.1f ms%s\n", slot_source, (long long) slot_tokens, what,
+                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), how);
+-- 
+2.43.0
+
