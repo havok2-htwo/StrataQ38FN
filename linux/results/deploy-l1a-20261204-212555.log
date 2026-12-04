@@ -1,0 +1,35 @@
+[21:25:55] deploy-l1a deploy watch=15 min; log /media/raid0/StrataQ38FN/linux/results/deploy-l1a-20261204-212555.log
+[21:25:55] guard: no window / bench unit active, strata.service runs from /media/raid0/StrataQ38FN/Strata-143-prod
+[21:25:55] production.json -> T16-212q-v31-prod262r-vision-cpu-perf3.json; server /media/raid0/StrataQ38FN/Strata-143-prod @ 07322ee1
+[21:25:55] engine strata-212q50-l1a-ba7a7d32 sha256 171cd43398ee70e4
+[21:25:55] tier dir /media/raid0/strata-kvspill: 527 GiB free (want >= 200; the tier keeps a 64 GiB reserve)
+[21:25:55] config /media/raid0/StrataQ38FN/linux/configs/T16-212q-v31-prod262r-vision-cpu-l1a.json.new written (sha256 c299ebdcae655880); diff vs T16-212q-v31-prod262r-vision-cpu-perf3.json:
+    84a85
+    >   "STRATA_PARK_CKPT_CANCEL": "1",
+    105c106
+    <  "exe": "/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-p1pace-43299e95",
+    ---
+    >  "exe": "/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l1a-ba7a7d32",
+    env.STRATA_CONV_TIER_DIR: deploy '/media/raid0/strata-kvspill' | arm '/media/raid0/strata-kvspill-bench/l1a/CANCEL'
+    log: deploy '/media/raid0/StrataQ38FN/Strata/strata-unsloth-ud-iq4_xs.log' | arm '/media/raid0/StrataQ38FN/linux/results/l1a-window-20261203-193953/CANCEL/engine.log'
+    port: deploy 8080 | arm 8091
+==> config vs /media/raid0/StrataQ38FN/linux/results/l1a-window-20261203-193953/CANCEL/config.json: differs in env.STRATA_CONV_TIER_DIR, log, port PASS
+[21:25:55] engine log /media/raid0/StrataQ38FN/Strata/strata-unsloth-ud-iq4_xs.log (1172422059 bytes); model qwen3.8-flash-next-unsloth-ud-iq4_xs
+[21:25:55] stop strata.service
+[21:26:31] production.json -> T16-212q-v31-prod262r-vision-cpu-l1a.json
+[21:26:31] start strata.service
+[21:28:26] loaded after 115 s
+==> gate (boot): split 12,25,37 (want 12,25,37); no-loan GiB free CUDA0 5.12 CUDA1 2.83 CUDA2 3.04 CUDA3 4.40; borrow lines 0; experts resident 100 % / hit path 24576; lanes [4, '0,3,6,9']; MiB free loaded 3771/1413/1631/2643 (floor 1100); lowest capture 1355 MiB (112 lines, floor 900); engine starts 1; drop_park not logged (protocol INFO only): skipped PASS
+[21:28:26] new run: [strata] 2026-12-04 21:26:33 engine started: /media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l1a-ba7a7d32 --serve --pack /media/raid0/S
+a) ok  {"ttft": 0.16, "events": 1, "content": "OK", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 19, "completion_tokens": 2, "total_tokens": 21, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+b) ok  {"ttft": 0.78, "events": 1, "content": "{\"ok\":true}", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 97, "completion_tokens": 6, "total_tokens": 103, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+c) ok  {"ttft": 0.75, "events": 28, "content": "", "calls": [{"id": "call_dd134d867e2345d3bef93fbc", "name": "get_time", "args": "{}"}], "finish": "tool_calls", "usage": {"prompt_tokens": 287, "completion_tokens": 39, "total_tokens": 326, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 101}
+d) ok  {"ttft": 0.23, "events": 45, "content": "Es ist **08:01 Uhr**.", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 329, "completion_tokens": 46, "total_tokens": 375, "prompt_tokens_details": {"cached_tokens": 282}}, "reasoning_chars": 123}
+e) ok  {"ttft": 0.38, "events": 127, "content": "17", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 73, "completion_tokens": 128, "total_tokens": 201, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 294}
+f) ok  {"ttft": 0.38, "events": 1, "content": "Rot", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 42, "completion_tokens": 2, "total_tokens": 44, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+==> smoke deploy-l1a-20261204-212555: a=ok b=ok c=ok d=ok e=ok f=ok PASS
+[21:28:30] watch: 15 min of serving from now (MainPID 2395654, NRestarts 0)
+==> gate (final): split 12,25,37 (want 12,25,37); no-loan GiB free CUDA0 5.12 CUDA1 2.83 CUDA2 3.04 CUDA3 4.40; borrow lines 0; experts resident 100 % / hit path 24576; lanes [4, '0,3,6,9']; MiB free loaded 3771/1413/1631/2643 (floor 1100); lowest capture 1355 MiB (116 lines, floor 900); engine starts 1; drop_park not logged (protocol INFO only): skipped PASS
+[21:43:32] INFO: capture stopped lines with ckpt_cancel=1 so far: 0 (need a solo->batch switch)
+[21:43:32] l1a live: PASS - production.json -> T16-212q-v31-prod262r-vision-cpu-l1a.json
+rollback command: /media/raid0/StrataQ38FN/linux/perf3/deploy-l1a.sh --rollback --detach
