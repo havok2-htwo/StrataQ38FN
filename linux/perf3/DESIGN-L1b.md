@@ -581,3 +581,22 @@ transient RAM per switch.
 
 The L1a production reading itself (Fable #23462) needs **≥ 24 h** and n ≥ 20 per class from 16K. It cannot be judged
 from the 1.77 h sample, where 142 of the 143 re-admissions were < 16K.
+
+---
+
+## Nachtrag: Review Gemini-Neon (#23478, 2026-12-04) — bei der Umsetzung mitnehmen
+
+Entscheidung (#23475/#23478): L1b + EARLY werden geparkt und mit dem nächsten Binary-Wechsel gebündelt (ein kalter Tier-Start). Es gibt kein eigenes Fenster.
+
+1. **`slot_park_flush` → `park_current`-Fallback (G:19613, G:19927/19965):** Schlägt `slot_park_put` nach `sl.chain.clear()` (G:17128) fehl, fehlen dem Fallback die bereits verschobenen Checkpoints.
+   - Auslöser: `!make_room` :17148, RAM-Floor :17167, `!stored` :17176, `bad_alloc` :17184.
+   - Folge: nur Performance, falsche Tokens entstehen nicht. In §2.5 notieren.
+2. **Vision (#2228, G:19721–19749):** Hat ein Checkpoint dasselbe Token-Präfix, aber ein geändertes Bild-Embedding, würde er vor G:19739 verschoben und nicht mehr gemeldet. Fix: Move nur bei `req_imgs.empty()`.
+3. **Falscher Fehlalarm in `STRATA_SLOT_CHAIN_MOVE_VERIFY`:**
+   - Auf dem Split stehen `used`, `imgs`, `pinned` und `slot_turn` nur auf dem äußeren `ConvCheckpoint` (G:13970, 14072), nicht auf `stage_parts[k]` (G:14304–14319).
+   - `stage_copy` (CC:221) überträgt sie dagegen auf jeden Part. `conversation_checkpoint_same` (CC:272–279) vergleicht rekursiv und meldet deshalb fälschlich ERR.
+   - Fix: beim Move auf `stage_parts` spiegeln oder vor dem Vergleich angleichen.
+4. **Exception-Safety im Sync-Fallback (G:18044–18053):**
+   - Problem: Wirft `bad_alloc` nach bereits erfolgten Moves, löscht `catch { sl.chain.clear(); }` die verschobenen Checkpoints, und in `checks` bleiben leere Hüllen zurück.
+   - Fix: Kopien zuerst in einen Zwischenvektor anlegen und erst nach Erfolg no-throw zusammensetzen und aus `checks` entfernen.
+5. **F3:** `stop` einmal vor `dst.reserve(src.size())` prüfen. Das spart bei schon gesetztem Flag ein unnötiges mmap/munmap (CA:125, lazy mmap).
