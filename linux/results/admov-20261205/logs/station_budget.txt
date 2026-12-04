@@ -1,0 +1,32 @@
+== perf3: 6488 requests in 24.55 h = 264/h (x0.325 of S0a x1)
+   S5 restore (RAM ckpt/live/borrow, logged)                          6.9 s/h     26.3 ms/req    2.3 %
+   S5b SSD tier read (logged disk_ms)                                 0.9 s/h      3.3 ms/req    0.3 %
+   S6 token part of start reads (0.157 ms/tok)                      119.4 s/h    451.8 ms/req   39.8 %
+   S7 cold read fixed rest (prompt - token part)                     41.1 s/h    155.4 ms/req   13.7 %
+   S8 warm read fixed rest (prompt - token - restore)                59.7 s/h    226.1 ms/req   19.9 %
+   S9 first window of batch admissions                                3.5 s/h     13.2 ms/req    1.2 %
+   S10 slot copy of new batch admissions (takes)                      4.0 s/h     15.0 ms/req    1.3 %
+   X1 solo->batch re-admission legs (prompt+window+copy)             10.8 s/h     40.9 ms/req    3.6 %
+   X2 batch->solo give-back copies                                   19.4 s/h     73.3 ms/req    6.5 %
+   X3 hand-back re-admission legs (prompt)                            8.5 s/h     32.2 ms/req    2.8 %
+   X4 yield parts + resumes (prompt)                                 20.8 s/h     78.7 ms/req    6.9 %
+   S3/S4 inter-admission gap (19 ms p50 x requests, burst_gap)        5.0 s/h     18.8 ms/req    1.7 %
+   total                                                            299.9 s/h   1135.1 ms/req   busy 8.3 % of the hour
+   non-token share 53 %;  per request: fixed 605 ms, token 452 ms
+   x1: 813/h -> admission main-thread time 923 s/h = rho_adm 0.26; fixed part 492 s/h [I: today's per-request mix held]
+   x2: 1626/h -> admission main-thread time 1846 s/h = rho_adm 0.51; fixed part 983 s/h [I: today's per-request mix held]
+   x3: 2439/h -> admission main-thread time 2769 s/h = rho_adm 0.77; fixed part 1475 s/h [I: today's per-request mix held]
+   x4: 3252/h -> admission main-thread time 3691 s/h = rho_adm 1.03; fixed part 1966 s/h [I: today's per-request mix held]
+== l1a: 400 requests in 2.29 h = 175/h (x0.215 of S0a x1)
+   S5 restore (RAM ckpt/live/borrow, logged)                          2.2 s/h     12.3 ms/req    0.7 %
+   S5b SSD tier read (logged disk_ms)                                 0.0 s/h      0.0 ms/req    0.0 %
+   S6 token part of start reads (0.157 ms/tok)                       55.2 s/h    315.4 ms/req   19.1 %
+   S7 cold read fixed rest (prompt - token part)                    111.3 s/h    635.8 ms/req   38.4 %
+   S8 warm read fixed rest (prompt - token - restore)                83.5 s/h    476.8 ms/req   28.8 %
+   S9 first window of batch admissions                                1.1 s/h      6.2 ms/req    0.4 %
+   S10 slot copy of new batch admissions (takes)                      0.7 s/h      4.1 ms/req    0.2 %
+   X1 solo->batch re-admission legs (prompt+window+copy)              2.8 s/h     15.9 ms/req    1.0 %
+   X2 batch->solo give-back copies                                    3.0 s/h     17.0 ms/req    1.0 %
+   X3 hand-back re-admission legs (prompt)                            1.2 s/h      6.9 ms/req    0.4 %
+   X4 yield parts + resumes (prompt)                                 28.8 s/h    164.3 ms/req    9.9 %
+   total                                                            289.7 s/h   1654.7 ms/req   busy 8.0 % of the hour

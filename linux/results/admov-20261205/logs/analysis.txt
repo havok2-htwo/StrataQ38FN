@@ -1,0 +1,183 @@
+/media/raid0/miniconda3/lib/python3.13/site-packages/numpy/lib/_nanfunctions_impl.py:1213: RuntimeWarning: Mean of empty slice
+  return np.nanmean(a, axis, out=out, keepdims=keepdims)
+/media/raid0/miniconda3/lib/python3.13/site-packages/numpy/lib/_nanfunctions_impl.py:1213: RuntimeWarning: Mean of empty slice
+  return np.nanmean(a, axis, out=out, keepdims=keepdims)
+/media/raid0/miniconda3/lib/python3.13/site-packages/numpy/lib/_nanfunctions_impl.py:1213: RuntimeWarning: Mean of empty slice
+  return np.nanmean(a, axis, out=out, keepdims=keepdims)
+/media/raid0/miniconda3/lib/python3.13/site-packages/numpy/lib/_nanfunctions_impl.py:1213: RuntimeWarning: Mean of empty slice
+  return np.nanmean(a, axis, out=out, keepdims=keepdims)
+/media/raid0/miniconda3/lib/python3.13/site-packages/numpy/lib/_nanfunctions_impl.py:1213: RuntimeWarning: Mean of empty slice
+  return np.nanmean(a, axis, out=out, keepdims=keepdims)
+/media/raid0/StrataQ38FN/linux/results/admov-20261205/logs/analyze.py:18: RuntimeWarning: divide by zero encountered in divide
+  u = np.abs(r) / (1.345 * s); w = np.where(u <= 1, 1.0, 1.0 / u)
+/media/raid0/StrataQ38FN/linux/results/admov-20261205/logs/analyze.py:18: RuntimeWarning: divide by zero encountered in divide
+  u = np.abs(r) / (1.345 * s); w = np.where(u <= 1, 1.0, 1.0 / u)
+/media/raid0/StrataQ38FN/linux/results/admov-20261205/logs/analyze.py:18: RuntimeWarning: divide by zero encountered in divide
+  u = np.abs(r) / (1.345 * s); w = np.where(u <= 1, 1.0, 1.0 / u)
+=== leg counts (run x cls x mode) [M] ===
+run    cls           mode 
+l1a    ra1_handback  solo       19
+       ra1_switch    batch     140
+       read          batch     222
+                     solo      177
+       yield_part    solo        1
+       yield_resume  batch       1
+perf3  ra1_handback  solo     1027
+       ra1_other     solo       17
+       ra1_switch    batch    1157
+       read          batch    3258
+                     solo     3150
+       yield_part    solo      112
+       yield_resume  batch      76
+                     solo        2
+
+=== start legs: mode x in-flight-before>0 (matched only) [M] ===
+conc    0.0   1.0
+mode             
+batch    10  3363
+solo   3170    55
+
+=== start legs by source x mode [M] ===
+mode       batch  solo
+src                   
+borrow        33    22
+cold        2122  1788
+ram_ckpt     677   535
+ram_live      44    13
+ssd           36    31
+warm_slot    568   938
+
+=== tiny reads (N <= 64), prompt_ms (and decode_ms = first window for batch, take_ms = slot copy) [M] ===
+         cls  mode       src    n   R_p50   p10   p50   p90    p99  mean  dec_p50  take_p50
+ra1_handback  solo warm_slot 1046 21443.5  77.0 165.0 379.0  632.7 202.4    129.0       NaN
+   ra1_other  solo warm_slot   17  1998.0   0.6  47.0 246.2  348.8  76.5     11.0       NaN
+  ra1_switch batch warm_slot 1297 17307.0   2.0  95.0 320.0  502.0 140.9     12.0      40.6
+        read batch  ram_ckpt   84  1025.5  38.3  76.0 366.7  508.4 142.3     11.5      13.1
+        read batch warm_slot   66   936.5  12.0 124.0 394.5  640.4 171.2     26.5      12.1
+        read  solo  ram_ckpt  122  1733.0  84.0 144.5 479.6  605.7 199.0     76.5       NaN
+        read  solo       ssd   10 16599.5 242.9 345.0 437.6  483.0 345.9   5576.5       NaN
+        read  solo warm_slot   51  1928.0  35.0  45.0 321.0 1986.0 182.8    467.0       NaN
+
+=== tiny reads (N<=64) prompt_ms p50 by R bucket, per cls/mode [M] ===
+                            size  median  <lambda_0>
+cls          mode  Rb                               
+ra1_handback solo  <4k       271    84.0       231.0
+                   4-16k     149   105.0       238.4
+                   16-32k    257   156.0       278.6
+                   32-64k    216   228.5       369.0
+                   64-128k   119   329.0       579.8
+                   >=128k     34   477.5       687.9
+ra1_other    solo  <4k        11    46.0        49.0
+                   4-16k       3    48.0        49.6
+                   32-64k      3   290.0       346.0
+ra1_switch   batch <4k       487    24.0        49.0
+                   4-16k     147    71.0       140.8
+                   16-32k    268   160.0       316.0
+                   32-64k    231   266.0       336.0
+                   64-128k   123   298.0       402.0
+                   >=128k     41   385.0       549.0
+read         batch <4k       125    76.0       300.6
+                   4-16k      21   332.0       586.0
+                   16-32k      1   359.0       359.0
+                   32-64k      6   312.0       567.5
+                   64-128k     1   334.0       334.0
+             solo  0           2   183.0       251.0
+                   <4k       115   141.0       478.4
+                   4-16k      37   105.0       332.4
+                   16-32k     15   120.0       420.4
+                   64-128k     6   259.0      1986.0
+                   >=128k     10   220.0       268.4
+
+=== tiny NEW-request reads (cls read, N<=64) by concurrency (in flight before admit) [M] ===
+                      size  median  <lambda_0>    mean
+mode  conc src                                        
+batch 1.0  ram_ckpt     82    76.0       368.9   137.6
+           ram_live      3   430.0       650.0   455.3
+           ssd           1   213.0       213.0   213.0
+           warm_slot    66   124.0       394.5   171.2
+solo  0.0  cold          1    98.0        98.0    98.0
+           ram_ckpt    117   141.0       484.4   195.2
+           ssd          10   345.0       437.6   345.9
+           warm_slot    41    37.0       304.0    98.7
+      1.0  ram_ckpt      5   262.0       380.6   287.0
+           warm_slot     4   945.0      2046.4  1020.2
+
+=== robust fits prompt_ms = a + b*N/1k (+ c*R/1k) [M-fit]; a with 95% bootstrap CI ===
+-- perf3
+perf3/solo/cold                            n= 1701  a=  246.2 [  240.0,  252.3] L1   231.2  N:153.677[152.113,155.875] L1 154.240
+perf3/solo/warm_slot                       n=  885  a=  419.1 [  391.6,  441.0] L1   385.2  N:159.388[156.274,162.273] L1 158.268 R:2.040[1.597,2.746] L1 2.530
+perf3/solo/ram_ckpt                        n=  500  a=  236.3 [  212.3,  269.3] L1   170.4  N:176.058[171.205,182.199] L1 184.120 R:3.055[2.837,3.230] L1 3.511
+perf3/solo/borrow                          n=   20  a=  368.4 [  247.4,  499.0] L1   343.7  N:157.421[154.017,167.688] L1 157.521 R:13.430[6.083,21.949] L1 14.180
+perf3/solo/ssd                             n=   31  a=  479.7 [  210.5,  619.2] L1   535.4  N:173.287[168.947,174.759] L1 172.969 R:1.421[-5.677,25.914] L1 -4.802
+perf3/batch/cold                           n= 1933  a=  208.5 [  203.4,  217.2] L1   190.5  N:163.421[157.071,167.012] L1 163.390
+perf3/batch/warm_slot                      n=  546  a=  306.6 [  274.3,  355.6] L1   328.7  N:189.032[180.437,193.606] L1 188.276 R:11.992[10.729,13.322] L1 11.416
+perf3/batch/ram_ckpt                       n=  666  a=  326.0 [  300.6,  355.0] L1   321.7  N:180.628[175.079,186.383] L1 180.511 R:3.003[2.710,3.267] L1 2.847
+perf3/batch/ram_live                       n=   44  a=   67.2 [  -79.8,  277.4] L1   103.7  N:200.755[146.008,229.785] L1 220.493 R:4.587[2.948,5.797] L1 3.818
+perf3/batch/borrow                         n=   33  a=  -31.9 [ -642.7,  786.4] L1  -363.0  N:167.915[153.021,197.371] L1 167.424 R:68.318[-46.077,153.123] L1 107.027
+perf3/batch/ssd                            n=   36  a=  438.9 [  289.9,  670.6] L1   391.5  N:185.600[177.743,187.006] L1 184.791 R:8.423[-14.964,20.260] L1 11.526
+-- l1a
+l1a/solo/cold                              n=   87  a=  529.7 [  493.9,  575.2] L1   487.2  N:455.432[443.082,461.983] L1 458.456
+l1a/solo/warm_slot                         n=   53  a=  846.6 [  265.9, 1153.4] L1   922.9  N:468.663[420.154,506.176] L1 480.629 R:3.182[-2.091,13.706] L1 1.186
+l1a/solo/ram_ckpt                          n=   35  a=  178.3 [  133.8,  328.5] L1   146.7  N:512.871[484.243,547.965] L1 521.065 R:4.559[1.244,7.654] L1 4.980
+l1a/batch/cold                             n=  189  a=  425.1 [  417.8,  431.6] L1   424.1  N:519.531[482.519,560.150] L1 522.236
+l1a/batch/warm_slot                        n=   22  a=  141.5 [   43.2,  201.0] L1   121.1  N:-6101.374[-19454.202,6578.597] L1 -2563.011 R:35.779[-21.351,87.400] L1 25.880
+-- both
+both/solo/cold                             n= 1788  a=  250.2 [  243.8,  257.5] L1   233.2  N:154.650[152.209,157.636] L1 154.780
+both/solo/warm_slot                        n=  938  a=  427.6 [  389.0,  463.8] L1   390.4  N:159.241[154.359,163.084] L1 157.940 R:2.280[1.607,3.247] L1 2.868
+both/solo/ram_ckpt                         n=  535  a=  236.5 [  211.0,  268.3] L1   167.9  N:178.193[173.032,184.084] L1 186.690 R:3.081[2.825,3.285] L1 3.507
+both/solo/borrow                           n=   22  a=   -5.6 [-12798.7,  518.1] L1   301.6  N:175.935[155.350,458.543] L1 160.162 R:15.456[-271.567,567.697] L1 15.933
+both/solo/ssd                              n=   31  a=  479.7 [  107.1,  642.4] L1   535.4  N:173.287[168.380,174.653] L1 172.969 R:1.421[-7.294,40.536] L1 -4.802
+both/batch/cold                            n= 2122  a=  233.6 [  224.5,  245.2] L1   205.1  N:156.901[151.194,162.715] L1 158.959
+both/batch/warm_slot                       n=  568  a=  281.5 [  240.4,  318.2] L1   291.9  N:190.330[183.545,196.031] L1 190.783 R:12.418[11.194,13.702] L1 12.234
+both/batch/ram_ckpt                        n=  677  a=  313.8 [  289.7,  342.5] L1   317.1  N:181.674[175.964,186.611] L1 180.509 R:3.112[2.808,3.383] L1 2.922
+both/batch/ram_live                        n=   44  a=   67.2 [ -100.4,  229.8] L1   103.7  N:200.755[169.620,232.567] L1 220.493 R:4.587[3.141,6.259] L1 3.818
+both/batch/borrow                          n=   33  a=  -31.9 [ -599.5,  744.7] L1  -363.0  N:167.915[155.145,199.207] L1 167.424 R:68.318[-40.729,153.085] L1 107.027
+both/batch/ssd                             n=   36  a=  438.9 [  301.8,  682.2] L1   391.5  N:185.600[177.133,186.985] L1 184.791 R:8.423[-17.550,20.835] L1 11.526
+both/solo/conc0/all-src                    n= 3170  a=  277.5 [  269.3,  285.0] L1   239.1  N:161.031[158.786,163.846] L1 161.434 R:3.907[3.668,4.165] L1 4.292
+both/solo/conc1/all-src                    n=   55  a=  204.2 [  178.8,  278.1] L1   188.2  N:185.288[183.804,211.885] L1 185.027 R:1.952[0.410,3.477] L1 1.934
+both/batch/conc1/all-src                   n= 3363  a=  256.7 [  244.8,  268.4] L1   197.3  N:174.866[170.141,181.959] L1 177.272 R:6.570[5.757,7.678] L1 7.315
+both/all/N<2k                              n= 4875  a=  291.9 [  274.7,  307.1] L1   289.8  N:150.903[139.904,163.079] L1 118.745 R:3.563[3.350,3.844] L1 3.880
+both/all/N2-8k                             n= 1462  a=  299.4 [  273.4,  323.4] L1   260.0  N:153.748[149.015,159.836] L1 153.618 R:4.833[4.585,5.157] L1 5.169
+both/all/N8-32k                            n=  422  a=  551.1 [  438.7,  631.9] L1   521.5  N:149.183[142.798,159.043] L1 148.991 R:4.090[3.062,5.188] L1 3.866
+both/all/N>=32k                            n=   48  a= -167.4 [-1703.0,  504.5] L1  -381.0  N:178.648[167.160,208.620] L1 178.834 R:11.747[4.415,61.962] L1 14.267
+both/ra1_switch(1 read)                    n= 1297  a=   43.6 [   40.3,   48.8] L1    41.2  R:3.292[3.085,3.474] L1 3.354
+both/ra1_handback(1 read)                  n= 1046  a=   98.9 [   93.6,  104.9] L1    81.7  R:2.740[2.495,2.996] L1 2.837
+both/all start legs                        n= 6807  a=  274.1 [  266.1,  282.3] L1   223.8  N:167.836[165.219,170.238] L1 169.496 R:4.003[3.818,4.242] L1 4.385
+
+=== engine-time accounting per hour (sum over legs) [M]/[M-fit] ===
+perf3: window 2026-12-03 20:49:12.233443022+01:00 .. 2026-12-04 21:22:38.402970076+01:00 = 24.56 h; admits 6297 + images 191 = 264.2 req/h (S0a x1 = 813/h -> x0.325)
+l1a: window 2026-12-04 21:28:26.522219895+01:00 .. 2026-12-04 23:45:37.867299080+01:00 = 2.29 h; admits 388 + images 12 = 174.9 req/h (S0a x1 = 813/h -> x0.215)
+perf3: prompt_ms sum 263.8 s/h; by cls ra1_handback 8.5, ra1_other 0.1, ra1_switch 7.4, read 227.1, yield_part 11.3, yield_resume 9.5; batch first windows 4.1 s/h; slot copies (takes) 7.0 s/h; give-backs 19.4 s/h
+      start legs: fixed (a + c*R) 94.3 s/h vs token part (b*N) 126.3 s/h (fixed share 43 %) [M-fit]
+      per request: prompt_ms 1011 ms over all legs; ra1 legs per start leg 0.34
+l1a: prompt_ms sum 282.7 s/h; by cls ra1_handback 1.2, ra1_switch 0.7, read 252.0, yield_part 1.6, yield_resume 27.2; batch first windows 1.8 s/h; slot copies (takes) 2.1 s/h; give-backs 3.0 s/h
+      start legs: fixed (a + c*R) 52.0 s/h vs token part (b*N) 57.3 s/h (fixed share 48 %) [M-fit]
+      per request: prompt_ms 1620 ms over all legs; ra1 legs per start leg 0.40
+
+=== requests per hour (admit + image lines) [M] ===
+count      28.0
+mean      246.0
+std       393.2
+min        17.0
+25%        39.5
+50%       106.0
+75%       231.0
+max      1531.0
+top hours: {Timestamp('2026-12-03 22:00:00+0100', tz='Europe/Berlin'): 373, Timestamp('2026-12-04 08:00:00+0100', tz='Europe/Berlin'): 390, Timestamp('2026-12-04 11:00:00+0100', tz='Europe/Berlin'): 842, Timestamp('2026-12-04 09:00:00+0100', tz='Europe/Berlin'): 1460, Timestamp('2026-12-04 10:00:00+0100', tz='Europe/Berlin'): 1531}
+
+=== server-side stations [M] (journal stamps: microseconds at receipt, prints flush=True) ===
+waited (s, 0.1 s print resolution) by kind:
+        count  mean   std  min  50%  90%   99%   max
+kind                                                
+long    294.0  0.34  1.47  0.0  0.0  1.1  3.21  23.2
+short  6391.0  0.16  0.47  0.0  0.0  0.6  2.00   9.8
+waiting>0 at admit: 0.0401 ; in_flight_before distribution: {0: 3211, 1: 1856, 2: 968, 3: 405, 4: 178, 5: 53, 6: 11, 7: 3}
+solo one-leg requests: n=2738; G==n share 1.00
+residual (admit line -> done line) - (engine prompt_ms + decode_ms), ms: {0.05: 2.5, 0.25: 3.2, 0.5: 4.5, 0.75: 13.7, 0.9: 20.3, 0.95: 23.8} mean 8.8
+   N in [0,1000): n=1076 resid p50 3.5 p90 20.9
+   N in [1000,8192): n=1457 resid p50 4.5 p90 20.2
+   N in [8192,1000000000.0): n=205 resid p50 14.0 p90 20.4
+   G in [0,50): n=741 resid p50 3.1 p90 4.2
+   G in [50,500): n=1592 resid p50 5.7 p90 21.0
+   G in [500,1000000000.0): n=405 resid p50 10.3 p90 21.4
+pre-admit (HTTP start -> arrived_at; el rounded to 1 s, so per-request +-0.5 s): mean -0.015 s, sem 0.006 ; median -0.020412683486938477
