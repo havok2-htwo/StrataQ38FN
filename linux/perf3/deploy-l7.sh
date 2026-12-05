@@ -9,6 +9,17 @@
 # Evidence: the GPU window l7 (REF_WIN = linux/results/l7-window-<ts>; README-l7.md): its summary must hold exactly one
 # '==> decide L7 ...' line and it must be '==> decide L7 (l7, STRATA_CHECKS_FREE_DEFER): PASS'; its L7ON arm's config is the
 # reference.
+# Alternative evidence (added 2026-12-05 with the fresh-start window, README-fs.md; Codex-Astra #23724): REF_WIN = the l7
+# window AND FS_WIN = linux/results/fs-window-<ts>, where
+#   - the l7 window's UNABRIDGED summary.md has exactly one decide L7 line and it is INCONCLUSIVE only on the six full
+#     give-back lines ((drift) / (b'') / (b-on) x full 32K / 128K give-back total), each matched individually; every other
+#     judged line PASS, no FAIL, the (gain) line PASS, the criteria count = the judged PASS lines (fs_summary.py --l7-ref);
+#   - the fs summary has exactly one '==> decide FS (...): PASS' line, its (bind) PASS line and one 'fs-binding:' line
+#     (fs_summary.py --fs-ref);
+#   - the binding is THIS deploy: o_exe_sha256 = the target exe's full sha256 (d6fe7648...), b_exe_sha256 = the rollback (l6)
+#     exe's (c80bb794...), o_env = STRATA_CHECKS_FREE_DEFER=1; the target config equals every O start's config and the l6
+#     base config every B start's config except port / log / STRATA_CONV_TIER_DIR.
+# The l7 window's own decision stays INCONCLUSIVE; this pair of windows is the documented basis instead.
 #   engine  strata-212q50-l7-b873f022 (branch g3-212-q50-l7 = production's l6 source 75c2f059 + the l6i log commit 067269c0 +
 #           c48fb9eb, 35c77705 (test only), 66f66e3f, b873f022 (review fixes); sha256 d6fe7648 = Strata-212q50-l7/build/strata;
 #           patches linux/patches/v0.2.12-l7/; amended before any data, 2026-12-05), build options = l6's (Strata-212q50-l6/build)
@@ -20,6 +31,7 @@
 # The deploy refuses with less than MIN_DISK_GIB free on the tier's disk.
 #
 #   REF_WIN=<l7 window dir> ./deploy-l7.sh --detach [--watch-min N | --no-watch]   deploy, gate, smoke, speed, watch; any failure -> rollback
+#   REF_WIN=<l7 window dir> FS_WIN=<fs window dir> ./deploy-l7.sh --detach ...        the same with the alternative evidence (above)
 #   ./deploy-l7.sh --dry-run                              read-only checks + self-tests + plan; stops / changes nothing
 #   ./deploy-l7.sh --rollback [--detach]                  production.json -> the l6 config, restart, health, fresh l6 engine start
 # Gates after the start (FAIL -> rollback): /health loaded within HEALTH_S; the new run's engine log: engine started with
@@ -54,6 +66,8 @@ QFULL_RE='strata serve: checkpoint free queue full: '
 ERR_RE='restoring slot [0-9]+ failed|cuda error'
 GATE_WIN=$L/results/l6s-window-20261205-124939  # an l6 window (its L6 arm ran production's l6 binary): the dry run's expression self-tests
 REF_WIN=${REF_WIN:-}; REF_ARM=L7ON
+FS_WIN=${FS_WIN:-}; FS_O_ARMS="O1 O2 O3 O4 O5 O6"; FS_B_ARMS="B1 B2 B3 B4 B5 B6"   # (the alternative evidence: README-fs.md)
+FSPY=$L/perf3/fs_summary.py
 SUMPY=$L/perf3/l7_summary.py
 SMOKE=$L/v31_smoke.py; VPY=$R/Strata/.venv/bin/python
 HUB=http://192.168.20.119:7420/api/threads/12/messages
@@ -70,7 +84,7 @@ while [ $# -gt 0 ]; do
         --detach) DETACH=1; shift ;;
         --foreground) FOREGROUND=1; shift ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 0 ;;
-        *) echo "usage: [REF_WIN=<l7 window dir>] $0 [--dry-run] [--detach | --foreground] [--watch-min N | --no-watch] | --rollback [--detach]"; exit 2 ;;
+        *) echo "usage: [REF_WIN=<l7 window dir> [FS_WIN=<fs window dir>]] $0 [--dry-run] [--detach | --foreground] [--watch-min N | --no-watch] | --rollback [--detach]"; exit 2 ;;
     esac
 done
 [[ "$WATCH_MIN" =~ ^[0-9]+$ ]] || { echo "--watch-min wants whole minutes"; exit 2; }
@@ -79,20 +93,42 @@ done
 ref_verdict() {
     local nd np; nd=$(grep -ac '^==> decide L7 ' "$1" 2>/dev/null || true); np=$(grep -acE '^==> decide L7 \(l7, STRATA_CHECKS_FREE_DEFER\): PASS( |$)' "$1" 2>/dev/null || true)
     REF_WHY="decide L7 lines $nd, PASS $np"; [ "$nd" = 1 ] && [ "$np" = 1 ]; }
+# ref_ok <REF_WIN> [<FS_WIN>]: 0 when REF_WIN holds the l7 PASS line (REF_MODE=l7), or - the alternative (README-fs.md,
+# Codex-Astra #23724) - when FS_WIN is given, REF_WIN's decide line is INCONCLUSIVE only on the six full give-back lines
+# (fs_summary.py --l7-ref, every line matched individually against the unabridged summary), FS_WIN's summary holds exactly one
+# decide FS PASS line with its binding (fs_summary.py --fs-ref), and that binding is this deploy's: O exe = $EXE (full
+# sha256 $EXE_SHA_FULL, also on disk now), B exe = $EXE_OLD (its full sha256 on disk), O env = STRATA_CHECKS_FREE_DEFER=1
+# (REF_MODE=fs).  The configs are bound later (fs_cfg_check: the target = every O start's config, the base = every B start's)
+ref_ok() {
+    local w0 out b o e; REF_MODE=
+    if ref_verdict "$1/summary.md"; then REF_MODE=l7; REF_WHY="l7 PASS line"; return 0; fi
+    w0=$REF_WHY
+    [ -n "${2:-}" ] || { REF_WHY="$w0 (no l7 PASS line; no FS_WIN for the alternative)"; return 1; }
+    out=$("$VPY" -I -B "$FSPY" --l7-ref "$1/summary.md" 2>&1) || { REF_WHY="$w0; l7 ref: $(echo "$out" | tail -1 | cut -c1-300)"; return 1; }
+    out=$("$VPY" -I -B "$FSPY" --fs-ref "$2/summary.md" 2>&1) || { REF_WHY="fs ref: $(echo "$out" | tail -1 | cut -c1-300)"; return 1; }
+    b=$(echo "$out" | sed -n 's/^fs-binding: b_exe_sha256=\([0-9a-f]*\) o_exe_sha256=\([0-9a-f]*\) o_env=\(.*\)$/\1/p')
+    o=$(echo "$out" | sed -n 's/^fs-binding: b_exe_sha256=\([0-9a-f]*\) o_exe_sha256=\([0-9a-f]*\) o_env=\(.*\)$/\2/p')
+    e=$(echo "$out" | sed -n 's/^fs-binding: b_exe_sha256=\([0-9a-f]*\) o_exe_sha256=\([0-9a-f]*\) o_env=\(.*\)$/\3/p')
+    [ "$o" = "$EXE_SHA_FULL" ] && [ "$(sha256sum "$EXE" 2>/dev/null | cut -c1-64)" = "$o" ] || { REF_WHY="fs binding: O exe sha256 ${o:0:16} is not this deploy's $(basename "$EXE") (${EXE_SHA_FULL:0:16}, on disk $(sha256sum "$EXE" 2>/dev/null | cut -c1-16))"; return 1; }
+    [ -n "$b" ] && [ "$(sha256sum "$EXE_OLD" 2>/dev/null | cut -c1-64)" = "$b" ] || { REF_WHY="fs binding: B exe sha256 ${b:0:16} is not the rollback engine $(basename "$EXE_OLD")"; return 1; }
+    [ "$e" = "STRATA_CHECKS_FREE_DEFER=1" ] || { REF_WHY="fs binding: O env '$e' is not STRATA_CHECKS_FREE_DEFER=1"; return 1; }
+    local x; for x in $FS_O_ARMS $FS_B_ARMS; do [ -s "$2/$x/config.json" ] || { REF_WHY="fs window without $x/config.json"; return 1; }; done
+    REF_MODE=fs; REF_WHY="l7 INCONCLUSIVE only on the six full give-back lines + fs PASS bound to O ${o:0:8} / B ${b:0:8} / $e"; return 0; }
 # REF_WIN: required for a real deploy (the l7 window dir, must hold $REF_ARM/config.json and the PASS verdict); checked before detaching
 if [ "$MODE" = deploy ] && [ "$DRY" = 0 ]; then
     if [ -z "$REF_WIN" ] || [ ! -s "$REF_WIN/$REF_ARM/config.json" ]; then
         echo "a real deploy needs REF_WIN=<the l7 window dir> holding $REF_ARM/config.json (got '${REF_WIN:-unset}')"
         ls -d "$L"/results/l7-window-* 2>/dev/null | sed 's/^/  candidate: /' || true; exit 2; fi
-    REF_WIN=$(readlink -f "$REF_WIN")
-    ref_verdict "$REF_WIN/summary.md" || { echo "REF_WIN $REF_WIN/summary.md has no single '==> decide L7 (l7, STRATA_CHECKS_FREE_DEFER): PASS' line ($REF_WHY): not deploying"; exit 2; }
+    REF_WIN=$(readlink -f "$REF_WIN"); [ -z "$FS_WIN" ] || FS_WIN=$(readlink -f "$FS_WIN")
+    ref_ok "$REF_WIN" "$FS_WIN" || { echo "REF_WIN $REF_WIN$([ -n "$FS_WIN" ] && echo " + FS_WIN $FS_WIN"): no single '==> decide L7 (l7, STRATA_CHECKS_FREE_DEFER): PASS' line, and the alternative (FS_WIN, README-fs.md) does not hold ($REF_WHY): not deploying"; exit 2; }
+    echo "evidence: $REF_MODE ($REF_WHY)"
 fi
 TS=${DEPLOY_TS:-$(date +%Y%m%d-%H%M%S)}
 in_unit() { grep -qE "/$DEPLOY_UNIT[.]service\$" /proc/$$/cgroup 2>/dev/null; }
 if [ "$DETACH" = 1 ] && [ "$DRY" = 0 ] && ! in_unit; then
     if systemctl --user is-active -q "$DEPLOY_UNIT"; then echo "$DEPLOY_UNIT is already running"; exit 1; fi
     systemctl --user reset-failed "$DEPLOY_UNIT" 2>/dev/null || true
-    systemd-run --user --unit="$DEPLOY_UNIT" --collect -p TimeoutStopSec=1200 --setenv=DEPLOY_TS="$TS" --setenv=REF_WIN="$REF_WIN" \
+    systemd-run --user --unit="$DEPLOY_UNIT" --collect -p TimeoutStopSec=1200 --setenv=DEPLOY_TS="$TS" --setenv=REF_WIN="$REF_WIN" --setenv=FS_WIN="$FS_WIN" \
         "$(readlink -f "$0")" "${CHILD_ARGS[@]}" || { echo "systemd-run failed"; exit 1; }
     echo "launched $DEPLOY_UNIT ($MODE); log $L/results/deploy-l7-$TS.log"
     echo "follow:  tail -f $L/results/deploy-l7-$TS.log   (or journalctl --user -fu $DEPLOY_UNIT)"
@@ -278,6 +314,22 @@ fi
 REFCFG=$REF_WIN/$REF_ARM/config.json
 log "reference: $REFCFG$REF_NOTE"
 cfg_vs_ref "$NEWCFG" "$REFCFG" || { log "the new config differs from the measured $REF_ARM arm beyond port / log / STRATA_CONV_TIER_DIR: not deploying"; exit 1; }
+# fs_cfg_check <FS_WIN>: (the alternative evidence) the target config = every O start's config, the l6 base config = every B
+# start's config (port / log / STRATA_CONV_TIER_DIR aside), and each start's recorded exe sha256 = the deploy's / rollback's
+fs_cfg_check() {
+    local x bad=0 os bs; os=$(sha256sum "$EXE" | cut -c1-64); bs=$(sha256sum "$EXE_OLD" | cut -c1-64)
+    for x in $FS_O_ARMS; do cfg_vs_ref "$NEWCFG" "$1/$x/config.json" > /dev/null || { log "fs: the new config differs from $x's"; bad=1; }
+        [ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("exe_sha256"))' "$1/$x/arm.json" 2>/dev/null)" = "$os" ] || { log "fs: $x's recorded exe sha256 is not $(basename "$EXE")'s"; bad=1; }; done
+    for x in $FS_B_ARMS; do cfg_vs_ref "$C/$BASE" "$1/$x/config.json" > /dev/null || { log "fs: the l6 base config differs from $x's"; bad=1; }
+        [ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("exe_sha256"))' "$1/$x/arm.json" 2>/dev/null)" = "$bs" ] || { log "fs: $x's recorded exe sha256 is not $(basename "$EXE_OLD")'s"; bad=1; }; done
+    return $bad; }
+if [ -n "$FS_WIN" ]; then
+    ref_ok "$REF_WIN" "$FS_WIN" || { log "evidence: $REF_WHY: not deploying"; exit 1; }
+    if [ "$REF_MODE" = fs ]; then
+        fs_cfg_check "$FS_WIN" || { log "the new config / the l6 base is not what the fs window measured: not deploying"; exit 1; }
+        log "evidence (alternative, README-fs.md): $REF_WHY; target config = O1..O6, base = B1..B6 (port / log / tier dir aside): PASS"
+    else log "evidence: the l7 PASS line (FS_WIN given but not needed)"; fi
+fi
 LOG=$(cfg_get "$NEWCFG" log); MODEL=$(cfg_get "$NEWCFG" model_name)
 [ "$LOG" = "$BASE_LOG" ] || log "note: the l7 config's engine log $LOG is not the l6 config's $BASE_LOG"
 log "engine log $LOG ($(stat -c %s "$LOG" 2>/dev/null || echo 0) bytes); model $MODEL"
@@ -403,9 +455,51 @@ for x in sys.stdin:
     if grep -q 'rollback "server restarted during the pre-PASS health retries' "$0" && grep -q 'rollback "engine restarted during the pre-PASS health retries' "$0"; then
         st "pre-PASS: MainPID / NRestarts / engine starts re-checked after the health retries" PASS; else st "pre-PASS instance checks not wired" FAIL; fi
     if grep -qF 'if [ "$(cnt_F "$LOG" "$OFF" "$DEFER_LINE")" -ge 1 ]; then' "$0"; then st "the CHECKS_FREE_DEFER startup gate is wired (grep -c to EOF after the start offset)" PASS; else st "CHECKS_FREE_DEFER startup gate not wired" FAIL; fi
+    # the alternative evidence (README-fs.md): REF_WIN = the l7 window (INCONCLUSIVE only on the six full give-back lines) +
+    # FS_WIN (one decide FS PASS line, bound to this deploy's binaries / profile / configs)
+    if "$VPY" -I -B "$FSPY" --self-test > "$G/fst.txt" 2>&1; then v=PASS; else v=FAIL; fi
+    st "fs_summary.py --self-test ($(tail -1 "$G/fst.txt"))" "$v"
+    L7W=$L/results/l7-window-20261205-153600
+    if [ -s "$L7W/summary.md" ]; then
+        # synthetic fs windows: fs_summary's own generator (B / O starts with this deploy's shas), summarized by fs_summary
+        mkfsw() { "$VPY" -I -B -c 'import importlib.util,sys,json,argparse,io,contextlib
+s=importlib.util.spec_from_file_location("fss", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
+spec=json.loads(sys.argv[3]); m._mkwin(sys.argv[2], {k: {a: ({int(x): y for x, y in b.items()} if a == "nvalid" else b) for a, b in v.items()} for k, v in spec.items()})
+buf=io.StringIO()
+with contextlib.redirect_stdout(buf):
+    m.summary(argparse.Namespace(dir=sys.argv[2], arms=" ".join(m.ARMS_FIXED), planned=None, tag="selftest"))
+open(sys.argv[2] + "/summary.md", "w").write(buf.getvalue())' "$FSPY" "$1" "$2"; }
+        mkfsw "$G/fs1" '{}' || true; mkfsw "$G/fs2" '{"O4": {"nvalid": {"128000": 4}}}' || true
+        mkfsw "$G/fs3" '{"O1": {"m128": 400.0}, "O2": {"m128": 400.0}, "O3": {"m128": 400.0}, "O4": {"m128": 400.0}}' || true
+        mkdir -p "$G/fs4"; cp -r "$G/fs1/." "$G/fs4/"; sed -i "s/^fs-binding: \(b_exe_sha256=[0-9a-f]*\) o_exe_sha256=[0-9a-f]*/fs-binding: \1 o_exe_sha256=$(printf '0%.0s' $(seq 64))/" "$G/fs4/summary.md"
+        mkdir -p "$G/l7x"; sed 's/^\(==> (drift) T2 32K turn ttft: .*\) PASS$/\1 INCONCLUSIVE/' "$L7W/summary.md" > "$G/l7x/summary.md"
+        mkdir -p "$G/l7f"; sed 's/^\(==> (b-on) full 128K give-back total: .*\) INCONCLUSIVE$/\1 FAIL/' "$L7W/summary.md" > "$G/l7f/summary.md"
+        mkdir -p "$G/l7p"; echo "==> decide L7 (l7, STRATA_CHECKS_FREE_DEFER): PASS (91 criteria passed)" > "$G/l7p/summary.md"
+        r=""; for c in "$L7W:" "$L7W:$G/fs1" "$L7W:$G/fs2" "$L7W:$G/fs3" "$L7W:$G/fs4" "$G/l7x:$G/fs1" "$G/l7f:$G/fs1" "$G/l7p:" "$G/r3:$G/fs1"; do
+            if ref_ok "${c%%:*}" "${c#*:}"; then r="$r ${REF_MODE}"; else r="$r -"; fi; done
+        st "alternative evidence: the real l7 window alone refused; + an fs PASS (bound to $(basename "$EXE") / $(basename "$EXE_OLD") / STRATA_CHECKS_FREE_DEFER=1) accepted; + fs INCONCLUSIVE / FAIL / another O sha refused; an l7 summary with one more INCONCLUSIVE line / a full give-back line FAIL + fs PASS refused; an l7 PASS line alone accepted; an l7 INCONCLUSIVE on (gain) + fs PASS refused ($r; want ' - fs - - - - - l7 -')" \
+           "$([ "$r" = " - fs - - - - - l7 -" ] && echo PASS || echo FAIL)"
+        # the configs: O starts built as the window builds them (the l6 config + exe + switch + port / log / tier) pass;
+        # one O start with another env, or a B start on the l7 exe, is refused
+        for x in $FS_O_ARMS $FS_B_ARMS; do mkdir -p "$G/fsc/$x"
+            case $x in O*) xe=$EXE; xd=1 ;; *) xe=$EXE_OLD; xd=0 ;; esac
+            python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); c["exe"]=sys.argv[2]; c["port"]=8091; c["log"]="/x/engine.log"; c["env"]["STRATA_CONV_TIER_DIR"]="/media/raid0/strata-kvspill-bench/fs/" + sys.argv[5]
+if sys.argv[3] == "1": c["env"]["STRATA_CHECKS_FREE_DEFER"]="1"
+json.dump(c, open(sys.argv[4] + "/config.json", "w"), indent=1)' "$C/$BASE" "$xe" "$xd" "$G/fsc/$x" "$x"
+            python3 -I -c 'import json,sys; json.dump({"exe_sha256": sys.argv[1]}, open(sys.argv[2] + "/arm.json", "w"))' "$(sha256sum "$xe" | cut -c1-64)" "$G/fsc/$x"; done
+        if fs_cfg_check "$G/fsc" > "$G/fc1.txt" 2>&1; then v1=1; else v1=0; fi
+        python3 -I -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["env"]["STRATA_STATE_HASH"]="1"; json.dump(c, open(p, "w"))' "$G/fsc/O5/config.json"
+        if fs_cfg_check "$G/fsc" > "$G/fc2.txt" 2>&1; then v2=1; else v2=0; fi
+        python3 -I -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["env"].pop("STRATA_STATE_HASH"); json.dump(c, open(p, "w"))' "$G/fsc/O5/config.json"
+        python3 -I -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["exe"]=sys.argv[2]; json.dump(c, open(p, "w"))' "$G/fsc/B3/config.json" "$EXE"
+        if fs_cfg_check "$G/fsc" > "$G/fc3.txt" 2>&1; then v3=1; else v3=0; fi
+        st "fs config binding: target = O1..O6 and l6 base = B1..B6 configs (port / log / tier aside) with their recorded sha256 accepted; an O start with STRATA_STATE_HASH / a B start on the l7 exe refused ($v1$v2$v3, want 100)" "$([ "$v1$v2$v3" = 100 ] && echo PASS || echo FAIL)"
+        grep -qF 'ref_ok "$REF_WIN" "$FS_WIN" ||' "$0" && grep -qF 'fs_cfg_check "$FS_WIN" ||' "$0" && grep -qF -- '--setenv=FS_WIN="$FS_WIN"' "$0" \
+            && st "the alternative is wired: before detaching (ref_ok), after the config is written (ref_ok + fs_cfg_check), FS_WIN passed to the unit" PASS || st "alternative evidence not wired" FAIL
+    else st "the l7 window's summary $L7W/summary.md is missing: alternative-evidence self-tests not run" FAIL; fi
     rm -rf "$G"
     cat <<PLAN
-  plan (not run; launch the real run with: REF_WIN=<l7 window dir> $L/perf3/deploy-l7.sh --detach; needs "deploy ja"):
+  plan (not run; launch the real run with: REF_WIN=<l7 window dir> [FS_WIN=<fs window dir>] $L/perf3/deploy-l7.sh --detach; needs "deploy ja"):
     1. hub post start; byte offset of $LOG
     2. systemctl --user stop strata.service
     3. ln -sfn $TARGET $C/production.json   (old target $BASE kept)
@@ -421,7 +515,7 @@ PLAN
 fi
 
 # ---------------------------------------------------------------- deploy
-post "deploy-l7 $TS: Start - Produktion -> $TARGET (l7-b873f022 + STRATA_CHECKS_FREE_DEFER=1: verworfene Checkpoints, die der Pool nicht behält, gibt ein Hintergrund-Thread frei; dazu die l6i-Logzeilen), Server unverändert; ein Neustart, SSD-Tier startet kalt; Referenz $REF_WIN (Log $LOGF)"
+post "deploy-l7 $TS: Start - Produktion -> $TARGET (l7-b873f022 + STRATA_CHECKS_FREE_DEFER=1: verworfene Checkpoints, die der Pool nicht behält, gibt ein Hintergrund-Thread frei; dazu die l6i-Logzeilen), Server unverändert; ein Neustart, SSD-Tier startet kalt; Referenz $REF_WIN$([ -n "$FS_WIN" ] && echo " + Frischstart-Fenster $FS_WIN") (Log $LOGF)"
 OFF=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
 DEPLOYING=1; trap 'rc=$?; [ "$DEPLOYING" = 1 ] && rollback "unexpected exit (rc $rc)"' EXIT
 trap 'rollback "interrupted (SIGINT)"' INT
