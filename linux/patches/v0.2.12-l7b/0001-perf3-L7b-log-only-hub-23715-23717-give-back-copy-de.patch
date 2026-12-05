@@ -1,0 +1,364 @@
+From 42cdf64b200160377e50eeffa42606d8900957b2 Mon Sep 17 00:00:00 2001
+From: havok2-htwo <havok2-htwo@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:44:12 +0100
+Subject: [PATCH] perf3 L7b (log only, hub #23715-#23717): 'give-back copy
+ detail' line per full/turn/chain give-back - copy_ms split into entry_sync_ms
+ / per-device copies / exit_sync_ms (host clocks around the existing calls:
+ direct path sync_all + per-device loop, host path per-device first/last
+ cudaDeviceSynchronize; per_dev=n/a with STRATA_SLOT_COPY_BATCHSYNC) plus the
+ free worker's queue before/after the copy (items, MiB, busy = inside a
+ destructor) via a new lock-free BoundedFreeWorker::peek() (relaxed atomic
+ mirrors, unit test); one startup 'give-back copy placement' line (paths, host
+ image memory, per-stage K/V placement, Mems_allowed_list / Cpus_allowed_list,
+ thread affinity, cpu, node). No computation, ordering, sync or allocation
+ change; gave back / give-back split / checkpoint drop lines unchanged
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/strata/program/free_worker.hpp |  28 ++++++
+ src/program/generate.cpp               | 130 +++++++++++++++++++++++++
+ tests/program/free_worker_test.cpp     |  21 ++++
+ 3 files changed, 179 insertions(+)
+
+diff --git a/include/strata/program/free_worker.hpp b/include/strata/program/free_worker.hpp
+index 12f2fb9e..c3a09faa 100644
+--- a/include/strata/program/free_worker.hpp
++++ b/include/strata/program/free_worker.hpp
+@@ -14,6 +14,7 @@
+ // destructor needs a device context must not be handed over.  One object at a time leaves the queue, in push order.
+ #pragma once
+ 
++#include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstddef>
+@@ -39,6 +40,14 @@ inline bool fits(const Limits& lim, size_t items, size_t queued_bytes, size_t by
+     return true;
+ }
+ 
++/// peek()'s copy of the counters (log only): read without the worker's lock, so the three fields need not be of the
++/// same instant
++struct Peek {
++    size_t items = 0;   ///< objects waiting or being destroyed
++    size_t bytes = 0;   ///< their bytes
++    bool busy = false;  ///< the worker is inside a destructor now
++};
++
+ template <class T>
+ class BoundedFreeWorker {
+ public:
+@@ -71,6 +80,7 @@ public:
+             ++items_;
+             bytes_ += bytes;
+             ++pushed_;
++            mirror();
+         }
+         go_.notify_one();
+         return true;
+@@ -81,6 +91,15 @@ public:
+     uint64_t pushed() const { std::lock_guard<std::mutex> lk(mu_); return pushed_; }
+     uint64_t freed() const { std::lock_guard<std::mutex> lk(mu_); return freed_; }
+     uint64_t refused() const { std::lock_guard<std::mutex> lk(mu_); return refused_; }
++    /// (log only) queued() / queued_bytes() and whether an object is being destroyed, without taking the lock: never
++    /// waits for the worker (relaxed atomic copies the worker and push() update under the lock)
++    Peek peek() const noexcept {
++        Peek p;
++        p.items = items_seen_.load(std::memory_order_relaxed);
++        p.bytes = bytes_seen_.load(std::memory_order_relaxed);
++        p.busy = busy_seen_.load(std::memory_order_relaxed);
++        return p;
++    }
+     /// Waits until nothing waits and nothing is being destroyed; returns how many objects it waited for (0: none
+     /// queued, returned at once).  `bytes_out`: their bytes.
+     size_t drain(size_t* bytes_out = nullptr) {
+@@ -108,15 +127,22 @@ private:
+             if (q_.empty()) return;   // stop_ and nothing left
+             std::pair<T, size_t> e = std::move(q_.front());
+             q_.pop_front();
++            busy_seen_.store(true, std::memory_order_relaxed);
+             lk.unlock();
+             { T dead = std::move(e.first); }   // the destruction: off the caller's thread
+             lk.lock();
+             --items_;
+             bytes_ -= e.second;
+             ++freed_;
++            busy_seen_.store(false, std::memory_order_relaxed);
++            mirror();
+             if (items_ == 0) idle_.notify_all();
+         }
+     }
++    void mirror() {   // (under mu_) peek()'s copies
++        items_seen_.store(items_, std::memory_order_relaxed);
++        bytes_seen_.store(bytes_, std::memory_order_relaxed);
++    }
+     const Limits lim_;
+     mutable std::mutex mu_;
+     std::condition_variable go_, idle_;
+@@ -124,6 +150,8 @@ private:
+     size_t items_ = 0, bytes_ = 0;   // queued + the one being destroyed
+     uint64_t pushed_ = 0, freed_ = 0, refused_ = 0;
+     bool stop_ = false;
++    std::atomic<size_t> items_seen_{0}, bytes_seen_{0};   // (log only: peek())
++    std::atomic<bool> busy_seen_{false};
+     std::thread thread_;
+ };
+ 
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index c6b1d037..ae931bb4 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -127,6 +127,7 @@
+ #if defined(__linux__)
+ #include <execinfo.h>
+ #include <fcntl.h>
++#include <sched.h>
+ #include <signal.h>
+ #include <unistd.h>
+ #endif
+@@ -16319,6 +16320,81 @@ int main(int argc, char** argv) {
+         // time (its own sync included) and the tokens it gave; 0 / 0 when the block did not run
+         double giveback_lane_ms = 0;
+         int64_t giveback_lane_give = 0;
++        // (log only, always: the give-back copy detail line, perf3 L7b) the last session copy's host-time split - host
++        // clocks around the calls the copy makes anyway (no sync, copy or allocation of its own).  entry_ms / exit_ms:
++        // the direct path's sync_all before / after its copies, the host path's per-device first / last
++        // cudaDeviceSynchronize summed over the devices; dev_ms[k]: device k's copies between them (per_dev: each
++        // device's copies are complete when its share returns - not with STRATA_SLOT_COPY_BATCHSYNC, which only queues
++        // them).  Set by the last direct_slot_copy / host_from_slot (copy_to_slot's too; the give-back reads it
++        // right after its own copy).
++        struct GbCopyDetail {
++            double entry_ms = 0, exit_ms = 0;
++            double dev_ms[16] = {};
++            size_t ndev = 0;
++            bool per_dev = false;
++        };
++        GbCopyDetail gbd;
++        // (log only) once at startup: where the give-back's session copy moves its bytes - the paths' switches, the
++        // host path's image memory (ConversationAllocator: pageable malloc, or mmap with STRATA_CONV_MMAP; never
++        // cudaHostAlloc'd or cudaHostRegister'ed: cudaMemcpy goes through the driver's own staging; the direct path
++        // has no host buffer), per stage its device and its QSA states' K/V placement (kv_mode 0 VRAM, 1 streamed:
++        // authoritative K/V in pinned host memory, 2 ring; elastic pools), and the process's NUMA / CPU placement
++        // (/proc/self/status, this thread's affinity and CPU).  Reads only.
++        static const bool giveback_place_said = [&] {
++            std::string mems = "?", cpus = "?";
++#if defined(__linux__)
++            if (FILE* f = std::fopen("/proc/self/status", "r")) {
++                char ln[512];
++                while (std::fgets(ln, sizeof ln, f) != nullptr) {
++                    auto val = [&](const char* key, std::string& out) {
++                        const size_t n = std::strlen(key);
++                        if (std::strncmp(ln, key, n) != 0) return;
++                        const char* v = ln + n;
++                        while (*v == ' ' || *v == '\t') ++v;
++                        out.assign(v);
++                        while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) out.pop_back();
++                    };
++                    val("Mems_allowed_list:", mems);
++                    val("Cpus_allowed_list:", cpus);
++                }
++                std::fclose(f);
++            }
++            int thr_cpus = -1, cpu = -1;
++            unsigned gcpu = 0, gnode = 0;
++            int node = -1;
++            cpu_set_t set;
++            CPU_ZERO(&set);
++            if (sched_getaffinity(0, sizeof set, &set) == 0) thr_cpus = CPU_COUNT(&set);
++            cpu = sched_getcpu();
++            if (getcpu(&gcpu, &gnode) == 0) node = (int) gnode;
++#else
++            int thr_cpus = -1, cpu = -1, node = -1;
++#endif
++            std::string st;
++            for (size_t k = 0; k < bslot_ss.size(); ++k) {
++                const strata::core::SessionState& m = k == 0 ? ss : stages[k - 1]->ss;
++                int n0 = 0, n1 = 0, n2 = 0, el = 0;
++                for (int64_t j = 0; j < m.qsa_alloc; ++j) {
++                    const auto& q = m.qsa_states[m.qsa_ord0 + j];
++                    (q.kv_mode == 1 ? n1 : q.kv_mode == 2 ? n2 : n0) += 1;
++                    el += q.kv_elastic >= 0 ? 1 : 0;
++                }
++                char b[160];
++                std::snprintf(b, sizeof b, "%ss%zu:dev=%d qsa=%lld vram=%d streamed=%d ring=%d elastic=%d slots=%zu",
++                              k == 0 ? "" : ",", k, k == 0 ? 0 : stages[k - 1]->dev, (long long) m.qsa_alloc, n0, n1,
++                              n2, el, bslot_ss[k].size());
++                st += b;
++            }
++            std::fprintf(stderr, "strata batch: give-back copy placement: slot_copy_direct=%d giveback_direct=%d "
++                                 "batchsync=%d host_image=%s registered=0 pinned_staging=none stages=[%s] "
++                                 "mems_allowed=%s cpus_allowed=%s thread_cpus=%d cpu=%d node=%d\n",
++                         slot_copy_direct ? 1 : 0, slot_copy_direct && slot_giveback_direct ? 1 : 0,
++                         slot_copy_batchsync_env() ? 1 : 0,
++                         strata::core::conversation_mmap_enabled() ? "pageable-mmap" : "pageable-malloc", st.c_str(),
++                         mems.c_str(), cpus.c_str(), thr_cpus, cpu, node);
++            return true;
++        }();
++        (void) giveback_place_said;
+         // --vision with --batch: queue the copy of the main region of device k's M-RoPE table (the admitted request's
+         // positions, the decode tail included: the whole region) into slot b's region, on the device's default stream.
+         // The callers synchronise the device after it (each device's last cudaDeviceSynchronize, or sync_all), so it
+@@ -16346,10 +16422,15 @@ int main(int argc, char** argv) {
+             // a copy that fails part-way leaves earlier residency refreshes queued on the legacy stream: drain them
+             // before the caller reuses the sessions (its zeroing runs on non-blocking streams, not ordered against these)
+             auto failed = [&]() { (void) sync_all(); return false; };
++            gbd = GbCopyDetail{};   // (log only: host clocks around the calls below)
++            const auto gse0 = Clock::now();
+             if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
++            gbd.entry_ms = std::chrono::duration<double, std::milli>(Clock::now() - gse0).count();
+             // STRATA_SLOT_COPY_BATCHSYNC: every copy is only queued, and the sync_all below is the one wait per device
+             const bool queued = slot_copy_batchsync_env();
++            gbd.per_dev = !queued;
+             for (size_t k = 0; k < bslot_ss.size(); ++k) {
++                const auto gdk0 = Clock::now();   // (log only)
+                 strata::core::SessionState& main_ss = k == 0 ? ss : stages[k - 1]->ss;
+                 strata::core::SessionState& slot_ss = *bslot_ss[k][(size_t) b];
+                 strata::core::SessionState& from = into_slot ? main_ss : slot_ss;
+@@ -16366,8 +16447,14 @@ int main(int argc, char** argv) {
+                                                             to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, queued))
+                         return failed();
+                 if (region && !queue_slot_region(k, b)) { e = "batch slot copy: the image positions failed"; return failed(); }
++                if (k < 16) {   // (log only)
++                    gbd.dev_ms[k] = std::chrono::duration<double, std::milli>(Clock::now() - gdk0).count();
++                    gbd.ndev = k + 1;
++                }
+             }
++            const auto gsx0 = Clock::now();   // (log only)
+             if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
++            gbd.exit_ms = std::chrono::duration<double, std::milli>(Clock::now() - gsx0).count();
+             return true;
+         };
+         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+@@ -16474,11 +16561,16 @@ int main(int argc, char** argv) {
+             // the host path: per stage the checkpoint's running state (or the slot's, through a host image), then each
+             // QSA layer's K/V [0, upto) through a host image
+             auto host_from_slot = [&]() -> bool {
++            gbd = GbCopyDetail{};   // (log only: host clocks around the calls below)
++            gbd.per_dev = true;
+             for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                 strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
+                 strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
+                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
++                const auto gse0 = Clock::now();   // (log only)
+                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
++                const auto gdk0 = Clock::now();   // (log only)
++                gbd.entry_ms += std::chrono::duration<double, std::milli>(gdk0 - gse0).count();
+                 if (at != nullptr) {
+                     if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
+                         return false;
+@@ -16497,7 +16589,13 @@ int main(int argc, char** argv) {
+                     if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
+                         return false;
+                 }
++                const auto gsx0 = Clock::now();   // (log only)
++                if (k < 16) {
++                    gbd.dev_ms[k] = std::chrono::duration<double, std::milli>(gsx0 - gdk0).count();
++                    gbd.ndev = k + 1;
++                }
+                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
++                gbd.exit_ms += std::chrono::duration<double, std::milli>(Clock::now() - gsx0).count();
+             }
+             return true;
+             };
+@@ -16560,7 +16658,9 @@ int main(int argc, char** argv) {
+                 giveback_copy_ms = std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
+                 if (at != nullptr && slot_giveback_verify && !giveback_verify()) {
+                     giveback_path = "host-ckpt-after-verify-err";   // (copy_ms stays the direct copy's)
++                    const GbCopyDetail direct_d = gbd;   // (log only: the detail line stays the direct copy's too)
+                     if (!host_from_slot()) return false;
++                    gbd = direct_d;
+                 }
+             } else {
+                 if (!host_from_slot()) return false;
+@@ -20326,6 +20426,10 @@ int main(int argc, char** argv) {
+                 // session restore, so no later capture takes them for this conversation's
+                 // STRATA_SLOT_PARK: the same (the park skipped for a slot that parks the conversation left them)
+                 if (park_capture_on || slot_park_on) conversations.take_reuse();
++                // (log only: the give-back copy detail line) the free worker's queue just before the copy, read
++                // without its lock (free_worker.hpp peek); all 0 with STRATA_CHECKS_FREE_DEFER off
++                const strata::program::free_worker::Peek gbw0 =
++                    ck_free ? ck_free->peek() : strata::program::free_worker::Peek{};
+                 const auto t0 = Clock::now();
+                 if (!copy_from_slot(slot_source, slot_ck, err)) {
+                     // the main session may be half written: read this prompt from the start
+@@ -20344,6 +20448,9 @@ int main(int argc, char** argv) {
+                     resume = 0;
+                     from_live = false;
+                 } else {
++                    // (log only) the free worker's queue right after the copy, before this give-back's own drop
++                    const strata::program::free_worker::Peek gbw1 =
++                        ck_free ? ck_free->peek() : strata::program::free_worker::Peek{};
+                     {   // the main session's checkpoints were of the conversation it held before: checks.clear()
+                         // (STRATA_CHECKS_FREE_DEFER: freed on the worker; the drop line: log only - main_before is the
+                         // main set this give-back replaces, the slot's own ones come after)
+@@ -20516,6 +20623,29 @@ int main(int argc, char** argv) {
+                                  (long long) slot_tokens, gb_total_ms, giveback_copy_ms, giveback_lane_ms,
+                                  (long long) giveback_lane_give, discard_ms,
+                                  gb_total_ms - giveback_copy_ms - giveback_lane_ms - discard_ms);
++                    // (log only, always, perf3 L7b) copy_ms's own split (GbCopyDetail: the entry / exit syncs and each
++                    // device's copies; per_dev=n/a when the copies were only queued) and the free worker's queue before
++                    // and after the copy (worker=off: STRATA_CHECKS_FREE_DEFER off, the counts 0).  A line of its own:
++                    // the gave-back, split and drop lines stay as they were
++                    {
++                        char pd[16 * 12 + 4] = "n/a";
++                        if (gbd.per_dev && gbd.ndev > 0) {
++                            size_t o = 0;
++                            pd[o++] = '[';
++                            for (size_t k = 0; k < gbd.ndev && o + 12 < sizeof pd; ++k) {
++                                const int n = std::snprintf(pd + o, sizeof pd - o, "%s%.2f", k == 0 ? "" : ",", gbd.dev_ms[k]);
++                                if (n > 0) o += (size_t) n;
++                            }
++                            if (o + 1 < sizeof pd) { pd[o++] = ']'; pd[o] = '\0'; }
++                        }
++                        std::fprintf(stderr, "strata batch: slot %d give-back copy detail: tokens=%lld entry_sync_ms=%.2f "
++                                     "copy_ms=%.1f exit_sync_ms=%.2f per_dev=%s path=%s worker_items_before=%zu "
++                                     "worker_bytes_mib_before=%zu worker_busy_before=%d worker_items_after=%zu "
++                                     "worker_bytes_mib_after=%zu worker=%s\n", slot_source, (long long) slot_tokens,
++                                     gbd.entry_ms, giveback_copy_ms, gbd.exit_ms, pd, giveback_path, gbw0.items,
++                                     gbw0.bytes >> 20, gbw0.busy ? 1 : 0, gbw1.items, gbw1.bytes >> 20,
++                                     ck_free ? "on" : "off");
++                    }
+                 }
+             }
+             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
+diff --git a/tests/program/free_worker_test.cpp b/tests/program/free_worker_test.cpp
+index 2433592c..354512c7 100644
+--- a/tests/program/free_worker_test.cpp
++++ b/tests/program/free_worker_test.cpp
+@@ -188,6 +188,26 @@ void test_shutdown() {
+     w.reset();   // destructor after stop: no second join
+ }
+ 
++// peek() (log only, the give-back copy detail line): the counters and whether an object is being destroyed, read
++// without the lock - here while the worker sits inside a destructor, and after drain
++void test_peek() {
++    Shared s;
++    fw::BoundedFreeWorker<Probe> w(fw::Limits{8, 1000});
++    fw::Peek p0 = w.peek();
++    check(p0.items == 0 && p0.bytes == 0 && !p0.busy, "peek: an idle worker");
++    s.close();
++    check(w.push(Probe(&s, 1), 100), "peek: push");
++    check(s.wait_entered(1), "peek: in flight");
++    check(w.push(Probe(&s, 2), 30), "peek: second push");
++    fw::Peek p1 = w.peek();
++    check(p1.items == 2 && p1.bytes == 130 && p1.busy, "peek: two counted, the worker inside a destructor");
++    check(p1.items == w.queued() && p1.bytes == w.queued_bytes(), "peek: the same as queued() / queued_bytes()");
++    s.release();
++    w.drain();
++    fw::Peek p2 = w.peek();
++    check(p2.items == 0 && p2.bytes == 0 && !p2.busy, "peek: empty and not busy after drain");
++}
++
+ #if STRATA_CONV_MMAP_SUPPORTED
+ void test_checkpoints() {
+     using Ck = strata::core::ConversationCheckpoint;
+@@ -242,6 +262,7 @@ int main() {
+     test_bounded_fallback();
+     test_drain_waits_for_in_flight();
+     test_shutdown();
++    test_peek();
+ #if STRATA_CONV_MMAP_SUPPORTED
+     test_checkpoints();   // the engine's checkpoint type with mapped buffers (Linux; MSVC has no setenv / mmap path)
+ #endif
+-- 
+2.43.0
+
