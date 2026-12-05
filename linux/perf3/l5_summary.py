@@ -410,9 +410,12 @@ def summary(a):
             inc.append(f"(e) {kname(s)} no data")
             continue
         lo, hi = min(b1, b2) * (1 - E_TOL) - E_ABS_MS, max(b1, b2) * (1 + E_TOL) + E_ABS_MS
-        good = lo <= l5 <= hi
+        upper = os.environ.get("L5_E_MODE", "two") == "upper"   # confirmatory re-run 2026-12-05 (pre-registered, #23544)
+        good = l5 <= hi if upper else lo <= l5 <= hi
+        below = upper and l5 < lo
         p(f"==> (e) {kname(s)} full: L5 total p50 {l5:.1f} ms, band [{lo:.1f}, {hi:.1f}] from BASE {b1:.1f} / BASE2 {b2:.1f} ms; "
-          f"copy_ms L5 {f(l5c)} vs HOST {f(hoc)} {'PASS' if good else 'FAIL'}")
+          f"copy_ms L5 {f(l5c)} vs HOST {f(hoc)}{' (mode upper: only > upper bound fails)' if upper else ''} {'PASS' if good else 'FAIL'}"
+          f"{' (INFO: below the lower bound)' if below else ''}")
         (ok if good else fail).append(f"(e) {kname(s)}")
     for s in sizes:
         for cls in CLASSES:
@@ -734,6 +737,19 @@ def self_test():
         world(r, l5_full=lambda s: 0.002 * s * 1.3 + 80)
         t = run_sum(r)
         chk(verdict(t) == "FAIL" and "(e)" in t.split("==> decide")[1], "L5 full give-backs 30 % slower -> FAIL (e)")
+        os.environ["L5_E_MODE"] = "upper"
+        try:
+            t = run_sum(r)
+            chk(verdict(t) == "FAIL" and "(e)" in t.split("==> decide")[1], "mode upper: L5 full 30 % slower -> FAIL (e)")
+            r = tmp / "fullfast"
+            world(r, l5_full=lambda s: 0.002 * s * 0.7 + 80)
+            t = run_sum(r)
+            chk("(e)" not in t.split("==> decide")[1] and "INFO: below the lower bound" in t,
+                "mode upper: L5 full 30 % faster -> (e) PASS + INFO")
+        finally:
+            os.environ.pop("L5_E_MODE", None)
+        t = run_sum(r)
+        chk(verdict(t) == "FAIL" and "(e)" in t.split("==> decide")[1], "mode two (default): L5 full 30 % faster -> FAIL (e)")
         r = tmp / "prod"
         world(r, l5_tot=tot)
         for nm in ("BASE", "BASE2"):

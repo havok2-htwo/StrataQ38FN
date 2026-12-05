@@ -77,7 +77,7 @@
 #   (needs the user's GPU-window approval; coordinate with the docs/bench session first)
 #   env: DRY_DIR, ARMS, WINDOW_S, RESERVE, ARM_CAP, POWER_WANT, EARLIEST_START, LATEST_END, PLAN_MAX_PCT, CONFLICT_WAIT_S, GB_SIZES,
 #        GB_REPS, GB_FULL_REPS, GB_VREPS, GB_PAUSE, GB_HOLD, PRESSURE_ABORT, MIN_DISK_RUN_GIB, GB_T1_TOK, GB_B_TOK, GB_B_AFTER, GB_FU_TOK, GB_A_TOK, GB_FB_TOK,
-#        SPEED_REPS, SPEED_TOK, BASE_GATE, BASE_GATE_MIN_N, MIN_AVAIL_GIB, MAX_TEMP_C, HOT_S, MIN_DISK_GIB, SRV
+#        SPEED_REPS, SPEED_TOK, BASE_GATE, BASE_GATE_MIN_N, MIN_AVAIL_GIB, MAX_TEMP_C, HOT_S, MIN_DISK_GIB, SRV, L5_E_MODE (summary: two | upper, see README-l5.md)
 #   results: linux/results/l5-window-<timestamp>/ (window.log, summary.md, <arm>/{config.json,arm.json,gate.json,
 #            power.csv,power-load.csv,marks.txt,speed.json,gb.json,engine.log,server.out,...})
 set -u

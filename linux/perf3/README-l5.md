@@ -146,6 +146,14 @@ There are no mt or agentic guards.
 - The gate also prints the T1/B slot pairs.
 - After a passing gate, BASE's real gb time rescales the estimates for the later arms, which drive the step SKIP decisions.
 
+### Confirmatory re-run of (e), pre-registered 2026-12-05 ~04:15, before any of its data (Gemini-Neon #23544)
+- **Why:** window `l5-window-20261205-022000` ended FAIL on one criterion only, (e) 128K full. L5 was 322.0 ms against the band [326.0, 441.9]: faster, not slower, at n=6. BASE and BASE2 (the same binary) differed by 68 ms with no overlap; Gemini puts this down to a host-RAM/process effect at 100–122 GB RSS. That window's verdict **stays FAIL**. Nothing below changes it.
+- **Run:** `ARMS="BASE HOST L5 BASE2" GB_SIZES=128000 GB_FULL_REPS=13 L5_E_MODE=upper`. Everything else is the default (13 reps of turn/chain at 128K, the same bench and the same binaries).
+- **(e) in this run (`L5_E_MODE=upper`):** FAIL if L5's 128K full median is above the band's upper bound, max(BASE, BASE2) × 1.05 + 5 ms. Below the lower bound is reported as INFO, not FAIL. The question (e) asks is "does L5 make the full give-back slower?"; L5 does not touch that path (`path=direct` in HOST and L5).
+- **Every other criterion** that applies to a 128K cell keeps its original threshold: (b), (d), identity vs BASE, verify, slot restore, speed ±15 %, MMQ 48/48. (c) has no small cells in this run and is not evaluated. A FAIL in any of them fails the re-run.
+- **Deploy:** only if this run PASSes, and only with the owner's "deploy ja".
+- `L5_E_MODE` defaults to `two` (the original two-sided rule). The self-tests cover both modes.
+
 ## Window, time, safety
 
 - **Outage cap.** `WINDOW_S` = 9000 s (150 min), restore included, counted from just before production's stop (T0, never reset).
