@@ -212,7 +212,7 @@ def pct(v, q):
 def check_url(url, production_proof=False):
     u = urllib.parse.urlsplit(url)
     if production_proof:
-        # deploy-l5.sh's path proof (Fable-5.2 #23565): ONE small give-back scenario against production, nothing else
+        # deploy-l5.sh / deploy-l6.sh path proof (Fable-5.2 #23565): ONE small give-back scenario against production
         if url.rstrip("/") != "http://127.0.0.1:8090":
             return f"--production-proof talks to http://127.0.0.1:8090 only (got {url})"
         return None
@@ -221,6 +221,20 @@ def check_url(url, production_proof=False):
     if u.port != 8091 or u.hostname not in ("127.0.0.1", "localhost"):
         return f"refusing {url}: this bench talks to 127.0.0.1:8091 only"
     return None
+
+
+PROOF_MAX_FULL = 2   # deploy-l6.sh: up to 2 full controls (an own-checkpoint full give-back, ', moved' with L6)
+
+
+def proof_refusal(a):
+    """None if the --production-proof arguments are allowed, else the refusal text (deploy-l5.sh: --reps 1 --full-reps 0;
+    deploy-l6.sh: --reps 0 --full-reps 2): cmd run, ONE size <= 16000, reps <= 2, full-reps 0..PROOF_MAX_FULL, no --probe"""
+    s = sizes_of(a)
+    if (a.cmd == "run" and len(s) == 1 and s[0] <= 16000 and 0 <= a.reps <= 2 and 0 <= a.full_reps <= PROOF_MAX_FULL
+            and not a.probe):
+        return None
+    return (f"--production-proof allows only: run, one size <= 16000, --reps <= 2, --full-reps 0-{PROOF_MAX_FULL}, "
+            f"no --probe")
 
 
 # ---- prompts (keyed by --run-id: the same for every arm) ------------------------------------------------------------
@@ -684,6 +698,15 @@ def self_test():
     sl = setup_slots([{"kind": "takes", "slot": 0, "tokens": 128100}, {"kind": "takes", "slot": 3, "tokens": 110},
                       {"kind": "gb", "slot": 3}], 128090)
     chk(sl == {"t1": 0, "b": 3}, f"setup slots from the 'takes' lines: T1 0, B 3 ({sl})")
+    pa = argparse.Namespace(cmd="run", sizes="9000", reps=1, full_reps=0, probe=False)
+
+    def pr(**kw):
+        return proof_refusal(argparse.Namespace(**dict(vars(pa), **kw)))
+    chk(pr() is None and pr(reps=0, full_reps=2) is None and pr(reps=0, full_reps=1) is None and pr(reps=2, full_reps=2) is None,
+        "production proof: deploy-l5 (9K, reps 1, full 0) and deploy-l6 (9K, reps 0, full 1-2) allowed")
+    chk(all(pr(**kw) for kw in ({"full_reps": 3}, {"reps": 3}, {"sizes": "17000"}, {"sizes": "9000,9000"}, {"probe": True},
+                                 {"cmd": "speed"}, {"full_reps": 10})),
+        "production proof: full-reps 3+, reps 3+, a size > 16000, two sizes, --probe, cmd speed refused")
     say(f"==> l5_giveback_bench self-test: {'PASS' if not bad else 'FAIL (' + '; '.join(bad) + ')'}")
     return 0 if not bad else 1
 
@@ -716,8 +739,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--production-proof", action="store_true",
-                    help="deploy-l5.sh only: allow http://127.0.0.1:8090 for cmd run with ONE size <= 16000, reps <= 2, "
-                         "full-reps 0 (a forced turn / chain give-back, ~45 s); everything else is refused")
+                    help="deploy-l5.sh / deploy-l6.sh only: allow http://127.0.0.1:8090 for cmd run with ONE size <= 16000, "
+                         "reps <= 2, full-reps 0-2 (a forced turn / chain give-back, ~45 s; deploy-l6: + up to 2 full "
+                         "own-checkpoint give-backs); everything else is refused")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
@@ -728,9 +752,8 @@ def main():
     except (ValueError, AssertionError):
         say("bad parameters: sizes >= 1000 tokens, reps / full-reps >= 0, pause >= 0.5, hold 0.3-3, fb-tokens < a-tokens, t1-tokens < b-tokens")
         return 2
-    if a.production_proof and not (a.cmd == "run" and len(s) == 1 and s[0] <= 16000 and a.reps <= 2 and a.full_reps == 0
-                                   and not a.probe):
-        say("--production-proof allows only: run, one size <= 16000, --reps <= 2, --full-reps 0, no --probe")
+    if a.production_proof and proof_refusal(a):
+        say(proof_refusal(a))
         return 2
     if a.estimate:
         print(est(a))
