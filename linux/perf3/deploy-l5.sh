@@ -19,7 +19,8 @@
 # Gates after the start (FAIL -> rollback): /health loaded within HEALTH_S; the new run's engine log: engine started with
 # the l5 exe, 'STRATA_SLOT_GIVEBACK_DIRECT=1 (verify=0, slot copy direct=1)', MMQ 48 of 48, split 12,25,37, no loans /
 # borrows, 100 % experts resident, 4 spec lanes, VRAM free floors; v31_smoke.py; speed gate; N minutes of serving without
-# an engine restart; final gate.  After the watch: INFO count of 'path=direct-ckpt' give-backs (and any non-direct paths).
+# an engine restart; final gate.  Path proof (WARN only, PATH_PROOF=0 skips): one forced 9K turn / chain give-back must
+# log path=direct-ckpt (l5_giveback_bench.py --production-proof, ~45 s).  After the watch: INFO count of 'path=direct-ckpt' give-backs (and any non-direct paths).
 # Log: linux/results/deploy-l5-<ts>.log; start / end to AITalk hub thread 12.
 set -euo pipefail
 R=/media/raid0/StrataQ38FN; L=$R/linux; C=$L/configs; URL=http://127.0.0.1:8090
@@ -111,13 +112,29 @@ switch_to() {   # switch_to <config>: stop, relink, start (server and drop-ins u
     log "production.json -> $1"; ln -sfn "$1" "$C/production.json" || { log "relink FAILED"; rc=1; }
     log "start strata.service"; systemctl --user start strata.service || { log "start FAILED"; rc=1; }
     return $rc; }
+# confirm_base <byte offset of the engine log before the rollback>: production really runs l1amq again (Codex-Astra #23563):
+# the link points to $BASE and the engine log has a fresh 'engine started:' with $EXE_OLD after the offset; loaded:true alone
+# would also accept a service that came back on the l5 engine
+BASE_LOG=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["log"])' "$C/$BASE" 2>/dev/null || echo "")
+log_size() { stat -c %s "$BASE_LOG" 2>/dev/null || echo 0; }
+confirm_base() {
+    local lnk es; lnk=$(readlink "$C/production.json" 2>/dev/null || echo '?')
+    [ "$lnk" = "$BASE" ] || { log "rollback NOT confirmed: production.json -> $lnk (want $BASE)"; return 1; }
+    [ -n "$BASE_LOG" ] || { log "rollback NOT confirmed: no engine log path in $BASE"; return 1; }
+    es=$(tail -c +"$(( $1 + 1 ))" "$BASE_LOG" 2>/dev/null | grep -a 'engine started:' | tail -1 || true)
+    case "$es" in *"$EXE_OLD "*) log "rollback confirmed: production.json -> $BASE, ${es:0:140}"; return 0 ;; esac
+    log "rollback NOT confirmed: last engine start since the rollback began: '${es:0:160}' (want $(basename "$EXE_OLD"))"; return 1; }
 ROLLING=0; DEPLOYING=0
 rollback() {
     [ "$ROLLING" = 1 ] && return; ROLLING=1; trap - EXIT; set +e
     log "ROLLING BACK to $BASE: $1"
     post "deploy-l5 $TS: FAIL ($1) - rolling back to $BASE" & POSTPID=$!
+    local rboff; rboff=$(log_size)
     switch_to "$BASE" || log "ROLLBACK SWITCH FAILED - check strata.service / production.json now"
-    if wait_loaded 900; then log "rollback: production loaded on $BASE"; post "deploy-l5 $TS: rolled back, production loaded on $BASE (log $LOGF)"
+    if wait_loaded 900; then
+        if confirm_base "$rboff"; then log "rollback: production loaded on $BASE"; post "deploy-l5 $TS: rolled back, production loaded on $BASE (log $LOGF)"
+        else log "ROLLBACK UNCONFIRMED - strata.service answers, but not on $BASE / $(basename "$EXE_OLD"); check now"
+             post "deploy-l5 $TS: ROLLBACK UNCONFIRMED - service up but not on $BASE / l1amq engine (log $LOGF)"; fi
     else log "ROLLBACK START FAILED - check strata.service now"; post "deploy-l5 $TS: ROLLBACK START FAILED - strata.service needs a look (log $LOGF)"; fi
     [ -n "${POSTPID:-}" ] && wait "$POSTPID" 2>/dev/null; exit 1; }   # plain wait also waits for the tee process substitution (hung 2026-12-05)
 
@@ -127,8 +144,11 @@ if [ "$MODE" = rollback ]; then
     [ -e "$C/$BASE" ] || { log "$C/$BASE missing"; exit 1; }
     if [ "$DRY" = 1 ]; then log "dry run: would stop, relink $BASE, start, wait for health"; exit 0; fi
     post "deploy-l5 rollback $TS: start (production -> $BASE)"
-    ROLLING=1; switch_to "$BASE" || log "rollback switch had a failing step - waiting for health anyway"
-    if wait_loaded 900; then log "rollback done: production on $BASE"; post "deploy-l5 rollback $TS: done, loaded (log $LOGF)"; exit 0; fi
+    ROLLING=1; RBOFF=$(log_size); switch_to "$BASE" || log "rollback switch had a failing step - waiting for health anyway"
+    if wait_loaded 900; then
+        if confirm_base "$RBOFF"; then log "rollback done: production on $BASE"; post "deploy-l5 rollback $TS: done, loaded on $BASE / l1amq (log $LOGF)"; exit 0; fi
+        log "ROLLBACK UNCONFIRMED - strata.service answers, but not on $BASE / $(basename "$EXE_OLD"); check now"
+        post "deploy-l5 rollback $TS: UNCONFIRMED - service up but not on $BASE / l1amq engine (log $LOGF)"; exit 1; fi
     log "ROLLBACK START FAILED - check strata.service now"; post "deploy-l5 rollback $TS: START FAILED (log $LOGF)"; exit 1
 fi
 
@@ -197,13 +217,16 @@ if [ "$DRY" = 1 ]; then
     OFF=0; LOG_T=$REF_WIN/$REF_ARM/engine.log
     echo "  self-test: GIVEBACK gate expression on the full $REF_ARM engine.log ($(stat -c %s "$LOG_T") bytes, OFF 0): $( [ "$(tail -c +$((OFF+1)) "$LOG_T" | grep -acF "$GB_LINE" || true)" -ge 1 ] && echo PASS || echo FAIL)"
     unset OFF LOG_T
+    echo "  self-test: path proof args (bench --dry-run, want rc 0): $(python3 -I "$L/perf3/l5_giveback_bench.py" run --production-proof --url "$URL" --model "$MODEL" --sizes 9000 --reps 1 --full-reps 0 --dry-run >/dev/null 2>&1 && echo 'rc 0 PASS' || echo FAIL); est $(python3 -I "$L/perf3/l5_giveback_bench.py" run --sizes 9000 --reps 1 --full-reps 0 --estimate) s"
+    echo "  self-test: path proof count on the $REF_ARM engine.log: direct-ckpt $(grep -ac 'path=direct-ckpt' "$REF_WIN/$REF_ARM/engine.log" || true), host-ckpt $(grep -ac 'path=host-ckpt' "$REF_WIN/$REF_ARM/engine.log" || true) (want > 0 / 0)"
     cat <<EOF
   plan (not run; launch the real run with: $L/perf3/deploy-l5.sh --detach):
     1. hub post start; byte offset of $LOG
     2. systemctl --user stop strata.service
     3. ln -sfn $TARGET $C/production.json   (old target $BASE kept)
     4. systemctl --user start strata.service; /health loaded within $HEALTH_S s
-    5. gate (boot); engine started with $(basename "$EXE"); GIVEBACK startup line; MMQ 48 of 48; v31_smoke.py --url $URL --model $MODEL; speed gate
+    5. gate (boot); engine started with $(basename "$EXE"); GIVEBACK startup line; MMQ 48 of 48; v31_smoke.py --url $URL --model $MODEL; speed gate;
+       path proof (WARN only): l5_giveback_bench.py run --production-proof --sizes 9000 --reps 1 --full-reps 0 -> want path=direct-ckpt >= 1, host-ckpt 0
     6. watch $WATCH_MIN min (MainPID / NRestarts / one engine start / health), gate (final), INFO give-back path counts
     7. hub post end; any FAIL -> rollback: stop, relink $BASE, start, health
   rollback command: $ROLLBACK_CMD
@@ -235,6 +258,24 @@ SG=$(python3 -I "$L/perf3/speed_gate.py" "$URL" "$MODEL" 3 2>&1) || true
 log "speed gate: $SG (want >= ${MIN_READ_TOKS:-4500}; l1amq deploy 2026-12-05 01:02: 6573 tok/s at ~14k tokens; a 15/48 build ~2500)"
 SPD=$(echo "$SG" | sed -n 's/^SPEED \([0-9]*\) .*/\1/p'); SPD=${SPD:-0}
 [ "$SPD" -ge "${MIN_READ_TOKS:-4500}" ] || rollback "speed gate FAIL: $SG"
+# path proof (Fable-5.2 #23565): on a quiet day the watch sees no checkpoint give-back at all, so force one small turn /
+# chain give-back (l5_giveback_bench.py --production-proof: 9K, prime + 1 rep, ~45 s) and look for 'path=direct-ckpt' in
+# the lines it caused.  WARN only, never a rollback (live traffic can spoil the T1/B setup; the host path is today's).
+if [ "${PATH_PROOF:-1}" = 1 ]; then
+    POFF=$(stat -c %s "$LOG" 2>/dev/null || echo 0); PJ=$L/results/deploy-l5-$TS.proof.json
+    prc=0; timeout -s INT 240 python3 -I "$L/perf3/l5_giveback_bench.py" run --production-proof --url "$URL" --model "$MODEL" \
+        --engine-log "$LOG" --run-id "deploy-l5-$TS" --label proof --sizes 9000 --reps 1 --full-reps 0 --out "$PJ" 2>&1 |
+        grep -a -E '^==> |\[gb ' | sed 's/^/    proof: /' || prc=$?
+    PLOG=$(tail -c +"$((POFF + 1))" "$LOG")
+    p_dc=$(grep -ac 'path=direct-ckpt' <<< "$PLOG" || true); p_hc=$(grep -ac 'path=host-ckpt' <<< "$PLOG" || true)
+    p_err=$(grep -aciE 'restoring slot [0-9]+ failed|cuda error' <<< "$PLOG" || true); unset PLOG
+    if [ "$p_dc" -ge 1 ] && [ "$p_hc" = 0 ] && [ "$p_err" = 0 ]; then log "path proof: PASS - $p_dc path=direct-ckpt give-back(s), host-ckpt 0, errors 0"
+    else log "WARN: path proof: direct-ckpt $p_dc, host-ckpt $p_hc, slot-restore/CUDA errors $p_err (bench rc $prc; see $PJ) - no rollback"
+         post "deploy-l5 $TS: WARN path proof direct-ckpt $p_dc / host-ckpt $p_hc / errors $p_err (no rollback; log $LOGF)"; fi
+    # the proof's requests must not have killed the server
+    systemctl --user is-active -q strata.service && [ "$(systemctl --user show strata.service -p MainPID --value)" = "$PID0" ] ||
+        rollback "server not the same instance after the path proof"
+else log "path proof skipped (PATH_PROOF=0)"; fi
 
 if [ "$WATCH_MIN" -gt 0 ]; then
     T0=$(date +%s)
@@ -249,6 +290,12 @@ if [ "$WATCH_MIN" -gt 0 ]; then
         if [ "$hrc" = 0 ]; then bad=0; else bad=$((bad + 1)); log "watch: /health miss $bad/8 (rc $hrc)"
             [ "$bad" -ge 8 ] && rollback "health not loaded 8 checks in a row"; fi
         sleep 15; done
+    # the loop may end with open /health misses (bad 1..7): probe on until one succeeds, same tolerance (Codex-Astra #23563)
+    while [ "$bad" -gt 0 ]; do
+        sleep 15; hrc=0; health_loaded 10 || hrc=$?
+        if [ "$hrc" = 0 ]; then log "watch: /health loaded again after $bad misses"; bad=0
+        else bad=$((bad + 1)); log "watch (after the window): /health miss $bad/8 (rc $hrc)"
+             [ "$bad" -ge 8 ] && rollback "health not loaded 8 checks in a row (at the end of the watch)"; fi; done
     gate "$LOG" "$OFF" "$SPLIT" "$MIN_FREE_MIB" "$CAPTURE_FLOOR_MIB" "$G" final || rollback "final gate FAIL after the watch (see $G)"
 else log "watch skipped (--no-watch)"; fi
 NEWLOG=$(tail -c +"$((OFF + 1))" "$LOG")
@@ -260,6 +307,14 @@ if [ "$n_hc" -gt 0 ] || [ "$n_err" -gt 0 ]; then
     log "WARN: L5 is on but $n_hc host-ckpt give-backs / $n_err error lines - not a rollback (the host path is today's behaviour), look at the engine log"
     post "deploy-l5 $TS: WARN host-ckpt $n_hc, giveback/CUDA error lines $n_err after the watch (no rollback; see $LOGF)"; fi
 unset NEWLOG
+# same service instance and a fresh successful /health right before PASS (Codex-Astra #23563; also with --no-watch)
+systemctl --user is-active -q strata.service || rollback "strata.service not active before PASS"
+[ "$(systemctl --user show strata.service -p MainPID --value)" = "$PID0" ] || rollback "server restarted before PASS (MainPID changed)"
+[ "$(systemctl --user show strata.service -p NRestarts --value)" = "$NR0" ] || rollback "systemd restarted strata.service before PASS"
+n=$(tail -c +"$((OFF + 1))" "$LOG" | grep -ac 'engine started:' || true); [ "$n" = 1 ] || rollback "engine restarted before PASS ($n engine starts)"
+fin=0; for i in 1 2 3; do health_loaded 10 && { fin=1; break; }; log "pre-PASS /health miss $i/3"; sleep 10; done
+[ "$fin" = 1 ] || rollback "no successful /health right before PASS"
+log "pre-PASS: same instance (MainPID $PID0, NRestarts $NR0, 1 engine start), /health loaded"
 DEPLOYING=0; trap - EXIT INT TERM
 log "l5 live: PASS - production.json -> $TARGET"
 post "deploy-l5 $TS: PASS - production on $TARGET (l5-1a654245, STRATA_SLOT_GIVEBACK_DIRECT=1); rollback: $ROLLBACK_CMD"

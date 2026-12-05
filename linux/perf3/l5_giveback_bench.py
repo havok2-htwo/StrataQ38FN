@@ -209,8 +209,13 @@ def pct(v, q):
     return v[lo] + (v[hi] - v[lo]) * (k - lo)
 
 
-def check_url(url):
+def check_url(url, production_proof=False):
     u = urllib.parse.urlsplit(url)
+    if production_proof:
+        # deploy-l5.sh's path proof (Fable-5.2 #23565): ONE small give-back scenario against production, nothing else
+        if url.rstrip("/") != "http://127.0.0.1:8090":
+            return f"--production-proof talks to http://127.0.0.1:8090 only (got {url})"
+        return None
     if u.port == 8090:
         return "refusing port 8090 (production): test servers run on 127.0.0.1:8091"
     if u.port != 8091 or u.hostname not in ("127.0.0.1", "localhost"):
@@ -710,6 +715,9 @@ def main():
     ap.add_argument("--estimate", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--production-proof", action="store_true",
+                    help="deploy-l5.sh only: allow http://127.0.0.1:8090 for cmd run with ONE size <= 16000, reps <= 2, "
+                         "full-reps 0 (a forced turn / chain give-back, ~45 s); everything else is refused")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
@@ -720,10 +728,14 @@ def main():
     except (ValueError, AssertionError):
         say("bad parameters: sizes >= 1000 tokens, reps / full-reps >= 0, pause >= 0.5, hold 0.3-3, fb-tokens < a-tokens, t1-tokens < b-tokens")
         return 2
+    if a.production_proof and not (a.cmd == "run" and len(s) == 1 and s[0] <= 16000 and a.reps <= 2 and a.full_reps == 0
+                                   and not a.probe):
+        say("--production-proof allows only: run, one size <= 16000, --reps <= 2, --full-reps 0, no --probe")
+        return 2
     if a.estimate:
         print(est(a))
         return 0
-    why = check_url(a.url)
+    why = check_url(a.url, a.production_proof)
     if why:
         say(why)
         return 2
