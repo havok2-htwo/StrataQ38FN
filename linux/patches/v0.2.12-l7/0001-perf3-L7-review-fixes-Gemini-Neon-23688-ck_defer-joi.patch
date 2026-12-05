@@ -1,0 +1,50 @@
+From 66f66e3f69c708b0823651f41612a05b92a5c565 Mon Sep 17 00:00:00 2001
+From: havok2-htwo <havok2-htwo@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:00:00 +0100
+Subject: [PATCH] perf3 L7 review fixes (Gemini-Neon #23688): ck_defer joins a
+ STRATA_CKPT_ASYNC copy before the hand-off (as CheckpointPool::give does);
+ tier_read drains the free queue only when the RAM admission fails, then looks
+ again (no unconditional drain on every SSD-tier restore)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/program/generate.cpp | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index ef6ac207..65dc4275 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -13301,6 +13301,9 @@ int main(int argc, char** argv) {
+         // (switch on) a dropped checkpoint the pool did not keep, to the worker; refused (queue full): left where it is,
+         // so its owner frees it synchronously as before
+         auto ck_defer = [&](ConvCheckpoint& c, CkDrop& d) {
++            // (Gemini-Neon #23688) the same join CheckpointPool::give does before it keeps one: a STRATA_CKPT_ASYNC copy
++            // still landing in these buffers must finish before they leave for the free thread
++            if (!c.gdn.empty()) strata::core::conversation_checkpoint_join(c.gdn.data());
+             const size_t bytes = c.bytes();
+             if (ck_free->push(std::move(c), bytes)) ++d.deferred;
+             else ++d.sync_freed;
+@@ -20093,11 +20096,16 @@ int main(int argc, char** argv) {
+                     bool ok = tm.parts == stages.size() + 1;
+                     if (!ok) why = "stage count";
+                     std::vector<strata::core::SessionReadLimits> lim(tm.parts);
+-                    if (ok) ck_free_settle(UINT64_MAX, "tier_read");   // (STRATA_CHECKS_FREE_DEFER: whenever queued)
+                     const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                     for (size_t k = 0; k < tm.parts && ok; ++k) {
+-                        lim[k].admit = [floor, &o](uint64_t need, std::string& w) {
+-                            const auto mem = strata::core::sample_host_memory();
++                        lim[k].admit = [floor, &o, &ck_free_settle](uint64_t need, std::string& w) {
++                            auto mem = strata::core::sample_host_memory();
++                            if (strata::core::conversation_memory_admit(
++                                    mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor)) return true;
++                            // STRATA_CHECKS_FREE_DEFER (Gemini-Neon #23688): only when RAM is short, let the queued frees
++                            // land first and look again (a no-op when nothing is queued)
++                            ck_free_settle(need, "tier_read");
++                            mem = strata::core::sample_host_memory();
+                             if (strata::core::conversation_memory_admit(
+                                     mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor)) return true;
+                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+-- 
+2.43.0
+
