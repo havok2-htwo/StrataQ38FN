@@ -67,6 +67,14 @@ if [ "$MODE" = deploy ] && [ "$DRY" = 0 ]; then
         echo "a real deploy needs REF_WIN=<the l6s window dir> holding $REF_ARM/config.json (got '${REF_WIN:-unset}')"
         ls -d "$L"/results/l6s-window-* 2>/dev/null | sed 's/^/  candidate: /' || true; exit 2; fi
     REF_WIN=$(readlink -f "$REF_WIN")
+    # Codex-Astra #23626: a config alone is not a verdict - REF_WIN must end in exactly one l6s PASS decision, and the main
+    # L6 window must have no FAIL (its INCONCLUSIVE came from the sibling recipe / 32K drift, both re-measured in l6s)
+    nd=$(grep -ac '^==> decide L6' "$REF_WIN/summary.md" 2>/dev/null || true)
+    np=$(grep -ac '^==> decide L6 (l6s, sibling only): PASS' "$REF_WIN/summary.md" 2>/dev/null || true)
+    [ "$nd" = 1 ] && [ "$np" = 1 ] || { echo "REF_WIN $REF_WIN/summary.md has no single '==> decide L6 (l6s, sibling only): PASS' line (decide lines $nd, PASS $np): not deploying"; exit 2; }
+    MAIN_WIN=${MAIN_WIN:-$L/results/l6-window-20261205-104900}
+    md=$(grep -a '^==> decide L6' "$MAIN_WIN/summary.md" 2>/dev/null || true)
+    case "$md" in *"failed:"*|*": FAIL"*|"") echo "main L6 window $MAIN_WIN: decide line '${md:0:160}' has a FAIL or is missing: not deploying"; exit 2 ;; esac
 fi
 TS=${DEPLOY_TS:-$(date +%Y%m%d-%H%M%S)}
 in_unit() { grep -qE "/$DEPLOY_UNIT[.]service\$" /proc/$$/cgroup 2>/dev/null; }
@@ -315,8 +323,23 @@ if [ "${PATH_PROOF:-1}" = 1 ]; then
         grep -a -E '^==> |\[gb ' | sed 's/^/    proof: /' || prc=$?
     p_mv=$(cnt_E "$LOG" "$POFF" "$MOVED_RE"); p_own=$(cnt_E "$LOG" "$POFF" "$OWN_RE"); p_err=$(cnt_Ei "$LOG" "$POFF" "$ERR_RE")
     p_hc=$(cnt_F "$LOG" "$POFF" 'path=host-ckpt')
-    if [ "$p_mv" -ge 1 ] && [ "$p_err" = 0 ]; then log "path proof: PASS - $p_mv of $p_own own-checkpoint give-back(s) moved, slot-restore/CUDA errors 0 (host-ckpt $p_hc INFO)"
-    else log "WARN: path proof: moved $p_mv of $p_own own-checkpoint give-backs, slot-restore/CUDA errors $p_err, host-ckpt $p_hc (bench rc $prc; see $PJ) - no rollback"
+    p_full=$(python3 -I - "$PJ" <<'PYF' 2>/dev/null || echo 0
+import json, sys
+try:
+    g = json.load(open(sys.argv[1]))
+except Exception:
+    print(0); sys.exit()
+n = 0
+for S in (g.get("sizes") or {}).values():
+    for x in (S or {}).get("full", []) or []:
+        w = ((x or {}).get("gb") or {}).get("what") or ""
+        if x.get("valid") and "of its own" in w and w.rstrip(")").endswith("moved"):
+            n += 1
+print(n)
+PYF
+)
+    if [ "${p_full:-0}" -ge 1 ] && [ "$p_mv" -ge 1 ] && [ "$p_err" = 0 ]; then log "path proof: PASS - $p_full valid full control(s) with own checkpoint moved; - $p_mv of $p_own own-checkpoint give-back(s) moved, slot-restore/CUDA errors 0 (host-ckpt $p_hc INFO)"
+    else log "WARN: path proof: valid full controls with own checkpoint moved ${p_full:-0}, moved $p_mv of $p_own own-checkpoint give-backs, slot-restore/CUDA errors $p_err, host-ckpt $p_hc (bench rc $prc; see $PJ) - no rollback"
          post "deploy-l6 $TS: WARN Pfadnachweis: verschoben $p_mv von $p_own Eigen-Checkpoint-Rückgaben, Fehler $p_err (kein Rollback; Log $LOGF)"; fi
     # the proof's requests must not have killed the server
     systemctl --user is-active -q strata.service && [ "$(systemctl --user show strata.service -p MainPID --value)" = "$PID0" ] ||
@@ -362,6 +385,10 @@ systemctl --user is-active -q strata.service || rollback "strata.service not act
 n=$(cnt_F "$LOG" "$OFF" 'engine started:'); [ "$n" = 1 ] || rollback "engine restarted before PASS ($n engine starts)"
 fin=0; for i in 1 2 3; do health_loaded 10 && { fin=1; break; }; log "pre-PASS /health miss $i/3"; sleep 10; done
 [ "$fin" = 1 ] || rollback "no successful /health right before PASS"
+# Codex-Astra #23626: the instance again right after the health answer (a restart during the retries must not pass)
+[ "$(systemctl --user show strata.service -p MainPID --value)" = "$PID0" ] || rollback "server restarted during the pre-PASS health retries"
+[ "$(systemctl --user show strata.service -p NRestarts --value)" = "$NR0" ] || rollback "systemd restarted strata.service during the pre-PASS health retries"
+n=$(cnt_F "$LOG" "$OFF" 'engine started:'); [ "$n" = 1 ] || rollback "engine restarted during the pre-PASS health retries ($n engine starts)"
 log "pre-PASS: same instance (MainPID $PID0, NRestarts $NR0, 1 engine start), /health loaded"
 DEPLOYING=0; trap - EXIT INT TERM
 log "l6 live: PASS - production.json -> $TARGET"
