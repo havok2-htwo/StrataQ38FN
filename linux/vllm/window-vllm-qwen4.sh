@@ -56,6 +56,7 @@
 #            <arm>/{cmd.txt,vllm.log,arm.json,smoke.json,decode.json,prefill.json,metrics.txt,smi-*.csv,*.txt})
 #   Cost: the production stop drops the ~124 GiB RAM conversation cache; coordinate with the docs/bench session first.
 set -u
+export LC_NUMERIC=C   # awk printf %.3f gave "0,900" under the German locale (q4-lmc start failed 2026-12-05 02:10)
 R=/media/raid0/StrataQ38FN; L=$R/linux; C=$L/configs; HERE=$L/vllm
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 URL=http://127.0.0.1:8090; TPORT=8091; TURL=http://127.0.0.1:$TPORT
