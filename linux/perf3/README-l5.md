@@ -146,13 +146,19 @@ There are no mt or agentic guards.
 - The gate also prints the T1/B slot pairs.
 - After a passing gate, BASE's real gb time rescales the estimates for the later arms, which drive the step SKIP decisions.
 
-### Confirmatory re-run of (e), pre-registered 2026-12-05 ~04:15, before any of its data (Gemini-Neon #23544)
-- **Why:** window `l5-window-20261205-022000` ended FAIL on one criterion only, (e) 128K full. L5 was 322.0 ms against the band [326.0, 441.9]: faster, not slower, at n=6. BASE and BASE2 (the same binary) differed by 68 ms with no overlap; Gemini puts this down to a host-RAM/process effect at 100–122 GB RSS. That window's verdict **stays FAIL**. Nothing below changes it.
-- **Run:** `ARMS="BASE HOST L5 BASE2" GB_SIZES=128000 GB_FULL_REPS=13 L5_E_MODE=upper`. Everything else is the default (13 reps of turn/chain at 128K, the same bench and the same binaries).
-- **(e) in this run (`L5_E_MODE=upper`):** FAIL if L5's 128K full median is above the band's upper bound, max(BASE, BASE2) × 1.05 + 5 ms. Below the lower bound is reported as INFO, not FAIL. The question (e) asks is "does L5 make the full give-back slower?"; L5 does not touch that path (`path=direct` in HOST and L5).
-- **Every other criterion** that applies to a 128K cell keeps its original threshold: (b), (d), identity vs BASE, verify, slot restore, speed ±15 %, MMQ 48/48. (c) has no small cells in this run and is not evaluated. A FAIL in any of them fails the re-run.
+### Confirmatory re-run of (e), pre-registered 2026-12-05 ~04:15 and amended ~04:30, both before any of its data (Gemini-Neon #23544; review workflow wf_d7c1e268)
+- **Why:** window `l5-window-20261205-022000` ended FAIL on one criterion only, (e) 128K full. L5 was 322.0 ms against the band [326.0, 441.9]: faster, not slower, at n=6. BASE and BASE2 (the same binary) differed by 68 ms with no overlap; Gemini puts this down to a host-RAM/process effect at 100–122 GB RSS. That window's verdict **stays FAIL**. Nothing below changes it: the summary reads the rule from the window's own `e_mode` file, never from the environment.
+- **Run:** `ARMS="HBASE BASE L5 BASE2 HOST VHASH" GB_SIZES=128000 GB_FULL_REPS=13 GB_VREPS=10 L5_E_MODE=upper WINDOW_S=5400 LATEST_END=09:30`. Everything else is the default (13 reps of turn/chain at 128K, the same binaries `494e2257` / `73afec0e`).
+- **Order:** HBASE takes the first slot after the production stop. L5 sits between BASE and BASE2 (A-B-A), so neither reference runs first. HOST only feeds (b)/(d), which have about 4× margin.
+- **(e) in this run (`e_mode` = upper):**
+  - FAIL if L5's 128K full median is above max(BASE, BASE2) × 1.05 + 5 ms.
+  - Below the lower bound is INFO, not FAIL.
+  - **INCONCLUSIVE** (only ever stricter) if fewer than 8 valid fulls exist per arm, or if BASE and BASE2 differ by more than 10 % (max/min − 1). Window 022000 had 19 % and would have been INCONCLUSIVE.
+  - The question (e) asks is "does L5 make the full give-back slower?"; L5 does not touch that path (`path=direct` in HOST and L5).
+- **Every other criterion keeps its threshold:** (b), (d), identity vs BASE, hash HBASE vs VHASH, verify (≥ 20 ok, 0 ERR; GB_VREPS 10 gives ≥ 20 at 128K), slot restore, (a), HOST representativeness, speed ±15 %, MMQ 48/48. (c) has no small cells in this run and is not evaluated. A FAIL in any of them fails the re-run; an INCONCLUSIVE leaves it INCONCLUSIVE.
+- **Limits:** one process per arm cannot rule out a +15 % effect hidden by process drift; the drift gate makes such runs INCONCLUSIVE rather than PASS. RSS/THP is not instrumented.
 - **Deploy:** only if this run PASSes, and only with the owner's "deploy ja".
-- `L5_E_MODE` defaults to `two` (the original two-sided rule). The self-tests cover both modes.
+- Self-tests cover: both modes, the boundary at hi and hi + 1 ms, the drift gate, a bogus mode, the environment being ignored, and this exact layout reaching PASS.
 
 ## Window, time, safety
 

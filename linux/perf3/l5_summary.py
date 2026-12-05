@@ -76,6 +76,18 @@ B_RATIO, B_ABS_MS, B_PER_KTOK = 0.35, 100.0, 1.5  # (b)
 C_RATIO = 1.10                                   # (c)
 D_P95_N = 20                                     # (d) p95 needs n >= 20, else the max
 E_TOL, E_ABS_MS = 0.05, 5.0                      # (e)
+E_UP_MIN_N, E_UP_DRIFT = 8, 0.10                 # (e) mode upper only: >= 8 valid fulls per arm, BASE/BASE2 drift <= 10 %, else INCONCLUSIVE
+E_MODES = ("two", "upper")
+
+
+def e_mode(d):
+    """(e) rule of a window: read from the window's own record <dir>/e_mode (window-l5.sh writes L5_E_MODE there at
+    prep), never from the caller's environment - so re-summarizing an old window cannot change its verdict."""
+    f = os.path.join(d, "e_mode")
+    m = open(f).read().strip() if os.path.exists(f) else "two"
+    if m not in E_MODES:
+        raise SystemExit(f"{f}: {m!r} is not one of {E_MODES}")
+    return m
 PATH_MIN = 10                                    # path proof per cell
 VERIFY_MIN_OK, VERIFY_MIN_64K, VERIFY_64K = 20, 4, 64000
 HASH_KEYS_EQ = ("L", "kv", "pooled_full", "tail", "gdn")
@@ -211,6 +223,7 @@ def summary(a):
         return n in A and A[n].gb is not None
 
     p(f"# L5 window summary{(' ' + a.tag) if a.tag else ''}")
+    p(f"(e) mode: {e_mode(a.dir)} (from {os.path.join(a.dir, 'e_mode')}; absent = two)")
     p()
     p(f"arms run: {' '.join(arms)}; planned: {' '.join(planned)}")
     miss = [n for n in planned if not need(n)]
@@ -410,7 +423,16 @@ def summary(a):
             inc.append(f"(e) {kname(s)} no data")
             continue
         lo, hi = min(b1, b2) * (1 - E_TOL) - E_ABS_MS, max(b1, b2) * (1 + E_TOL) + E_ABS_MS
-        upper = os.environ.get("L5_E_MODE", "two") == "upper"   # confirmatory re-run 2026-12-05 (pre-registered, #23544)
+        upper = e_mode(a.dir) == "upper"   # confirmatory re-run 2026-12-05 (pre-registered, #23544 + review wf_d7c1e268)
+        if upper:
+            ns = {n: len(A[n].fulls(s)) for n in ("BASE", "BASE2", "L5")}
+            drift = max(b1, b2) / min(b1, b2) - 1
+            if min(ns.values()) < E_UP_MIN_N or drift > E_UP_DRIFT:
+                why = (f"valid fulls {ns} (want >= {E_UP_MIN_N} each)" if min(ns.values()) < E_UP_MIN_N
+                       else f"BASE / BASE2 drift {drift * 100:.1f} % > {E_UP_DRIFT * 100:.0f} %")
+                p(f"==> (e) {kname(s)} full: L5 {l5:.1f} / BASE {b1:.1f} / BASE2 {b2:.1f} ms (mode upper): {why} INCONCLUSIVE")
+                inc.append(f"(e) {kname(s)} {why}")
+                continue
         good = l5 <= hi if upper else lo <= l5 <= hi
         below = upper and l5 < lo
         p(f"==> (e) {kname(s)} full: L5 total p50 {l5:.1f} ms, band [{lo:.1f}, {hi:.1f}] from BASE {b1:.1f} / BASE2 {b2:.1f} ms; "
@@ -737,19 +759,57 @@ def self_test():
         world(r, l5_full=lambda s: 0.002 * s * 1.3 + 80)
         t = run_sum(r)
         chk(verdict(t) == "FAIL" and "(e)" in t.split("==> decide")[1], "L5 full give-backs 30 % slower -> FAIL (e)")
-        os.environ["L5_E_MODE"] = "upper"
+        os.environ["L5_E_MODE"] = "upper"   # the environment must NOT change the rule (only <dir>/e_mode does)
         try:
             t = run_sum(r)
-            chk(verdict(t) == "FAIL" and "(e)" in t.split("==> decide")[1], "mode upper: L5 full 30 % slower -> FAIL (e)")
-            r = tmp / "fullfast"
-            world(r, l5_full=lambda s: 0.002 * s * 0.7 + 80)
-            t = run_sum(r)
-            chk("(e)" not in t.split("==> decide")[1] and "INFO: below the lower bound" in t,
-                "mode upper: L5 full 30 % faster -> (e) PASS + INFO")
+            chk("(e) mode: two" in t, "L5_E_MODE in the environment is ignored by the summary (no e_mode file -> two)")
         finally:
             os.environ.pop("L5_E_MODE", None)
+        (r / "e_mode").write_text("upper\n")
         t = run_sum(r)
+        chk(verdict(t) == "FAIL" and "(e)" in t.split("==> decide")[1] and "(e) mode: upper" in t,
+            "mode upper: L5 full 30 % slower -> FAIL (e)")
+        rf = tmp / "fullfast"
+        world(rf, l5_full=lambda s: 0.002 * s * 0.7 + 80)
+        t = run_sum(rf)
         chk(verdict(t) == "FAIL" and "(e)" in t.split("==> decide")[1], "mode two (default): L5 full 30 % faster -> FAIL (e)")
+        (rf / "e_mode").write_text("upper\n")
+        t = run_sum(rf)
+        chk(verdict(t) == "PASS" and re.search(r"==> \(e\) 128K full: .* PASS \(INFO: below the lower bound\)", t) is not None,
+            "mode upper: L5 full 30 % faster -> PASS, (e) line PASS + INFO")
+        # boundaries in mode upper: BASE = BASE2 = 0.002 s + 80 -> hi = x * 1.05 + 5
+        hi_of = lambda s: (0.002 * s + 80) * 1.05 + 5
+        for nm, fn, want in (("at_hi", lambda s: hi_of(s), "PASS"), ("above_hi", lambda s: hi_of(s) + 1.0, "FAIL")):
+            rb = tmp / nm
+            world(rb, l5_full=fn)
+            (rb / "e_mode").write_text("upper\n")
+            t = run_sum(rb)
+            chk(verdict(t) == want, f"mode upper: L5 full {nm} -> {want}")
+        rd = tmp / "drift"
+        world(rd)
+        _mk(rd, "BASE2", None, tot, None, sha, full_total=lambda s: (0.002 * s + 80) * 1.2)
+        (rd / "e_mode").write_text("upper\n")
+        t = run_sum(rd)
+        chk("(e)" in t and "drift" in t and verdict(t) == "INCONCLUSIVE", "mode upper: BASE2 20 % off BASE -> (e) INCONCLUSIVE (drift gate)")
+        # the exact confirmatory re-run (README-l5.md): ARMS HBASE BASE L5 BASE2 HOST VHASH, 128K only, 13 reps + 13 fulls,
+        # GB_VREPS 10, e_mode upper -> must be able to reach PASS (review wf_d7c1e268: hash / verify must not stay INCONCLUSIVE)
+        rx, one = tmp / "rerun", (128000,)
+        _mk(rx, "BASE", None, tot, None, sha, sizes=one, n=13)
+        _mk(rx, "BASE2", None, tot, None, sha, sizes=one, n=13)
+        _mk(rx, "HOST", host_copy, tot, "host-ckpt", sha, startup=(0, 0, 1), sizes=one, n=13)
+        _mk(rx, "L5", l5_copy, tot, "direct-ckpt", sha, startup=(1, 0, 1), sizes=one, n=13)
+        _mk(rx, "VHASH", l5_copy, tot, "direct-ckpt", sha, hashes=hsh, verify=True, startup=(1, 1, 1), sizes=one, n=10)
+        _mk(rx, "HBASE", None, tot, None, sha, hashes=hsh, sizes=one, n=10)
+        (rx / "e_mode").write_text("upper\n")
+        t = run_sum(rx, arms="HBASE BASE L5 BASE2 HOST VHASH")
+        chk(verdict(t) == "PASS", "confirmatory re-run layout (6 arms, 128K only, VREPS 10, upper) can PASS")
+        if verdict(t) != "PASS":
+            print("\n".join(l for l in t.splitlines() if "INCONCLUSIVE" in l or "FAIL" in l or "decide" in l))
+        (rd / "e_mode").write_text("bogus\n")
+        try:
+            run_sum(rd); chk(False, "e_mode 'bogus' refused")
+        except SystemExit:
+            chk(True, "e_mode 'bogus' refused")
         r = tmp / "prod"
         world(r, l5_tot=tot)
         for nm in ("BASE", "BASE2"):

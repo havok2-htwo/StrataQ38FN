@@ -120,6 +120,7 @@ MIN_DISK_RUN_GIB=${MIN_DISK_RUN_GIB:-100}                     # guardian: less f
 SPLIT_MIN_FREE_MIB=${SPLIT_MIN_FREE_MIB:-1100}                # boot gate (logged: production's split, not strict)
 KILL_GRACE=${KILL_GRACE:-150}
 GB_SIZES=${GB_SIZES:-128000,64000,32000,9000}; GB_REPS=${GB_REPS:-13}; GB_FULL_REPS=${GB_FULL_REPS:-8}; GB_VREPS=${GB_VREPS:-3}
+L5_E_MODE=${L5_E_MODE:-two}; case "$L5_E_MODE" in two|upper) ;; *) echo "L5_E_MODE=$L5_E_MODE: want two | upper"; exit 2 ;; esac   # (e) rule, recorded in $OUT/e_mode
 GB_PAUSE=${GB_PAUSE:-2.0}; GB_HOLD=${GB_HOLD:-0.8}; GB_T1_TOK=${GB_T1_TOK:-64}; GB_B_TOK=${GB_B_TOK:-128}; GB_B_AFTER=${GB_B_AFTER:-0.1}
 GB_FU_TOK=${GB_FU_TOK:-32}; GB_A_TOK=${GB_A_TOK:-160}; GB_FB_TOK=${GB_FB_TOK:-16}
 SPEED_REPS=${SPEED_REPS:-3}; SPEED_TOK=${SPEED_TOK:-14000}
@@ -566,7 +567,8 @@ if [ -z "$DETACHED" ]; then
     else DETACHED="NOT detached (a real run would refuse: see --help)"; fi
 fi
 mkdir -p "$OUT"
-log "window prep $TAG ($DETACHED; production's limits nofile/memlock: $PROD_LIMITS): arms $ARMS; power $(pwr); production $(basename "$PRODSRC") sha256 $PRODCFG_SHA, exe $(basename "$PEXE") sha256 $PROD_SHA, split $SPLIT_PROD, unit env/drop-ins $UNIT_FP (server $PSRV); l5 $L5_EXE sha256 $EXE_SHA ($TREE_NOTE); server $SRV @$SRV_HEAD; model $MODEL; MemAvailable $MEMAV GiB; disk ${DISK} GiB; gb timed: $GB_ARGS_T (~$GB_EST_T s), untimed: $GB_ARGS_U (~$GB_EST_U s); time: $TG_NOW; production's server env: $SRVENV"
+echo "$L5_E_MODE" > "$OUT/e_mode"   # the summary reads the (e) rule from here, never from its environment
+log "window prep $TAG ((e) rule $L5_E_MODE; $DETACHED; production's limits nofile/memlock: $PROD_LIMITS): arms $ARMS; power $(pwr); production $(basename "$PRODSRC") sha256 $PRODCFG_SHA, exe $(basename "$PEXE") sha256 $PROD_SHA, split $SPLIT_PROD, unit env/drop-ins $UNIT_FP (server $PSRV); l5 $L5_EXE sha256 $EXE_SHA ($TREE_NOTE); server $SRV @$SRV_HEAD; model $MODEL; MemAvailable $MEMAV GiB; disk ${DISK} GiB; gb timed: $GB_ARGS_T (~$GB_EST_T s), untimed: $GB_ARGS_U (~$GB_EST_U s); time: $TG_NOW; production's server env: $SRVENV"
 
 # per-arm files: config.json (production.json with exe / env / log / port changed), server.env, arm.json, split
 mkarm() {   # $1 arm, $2 exe, then engine env changes (K=V sets, -K drops)
@@ -655,6 +657,7 @@ if [ "$DRY" = 1 ]; then
     echo "launch: $DETACHED"
     [ -n "$CONFLICT" ] && echo "dry run: a real run would wait up to $CONFLICT_WAIT_S s / refuse now: $CONFLICT" || echo "dry run: no conflicting window / bench / unit / 8091 listener; power and time gates ok ($TG_NOW)"
     echo "dry run: prep checks and configs ok (written to $OUT, removed on exit); production untouched; nothing posted; no unit armed"
+    echo "(e) rule: L5_E_MODE=$L5_E_MODE (written to \$OUT/e_mode; README-l5.md)"
     echo "plan: outage expected ~$(( NEED_S / 60 )) min; cap $(( WINDOW_S / 60 )) min incl. restore; no step after $(( (WINDOW_S - RESERVE) / 60 )) min ($(( $(keep_for x) / 60 )) min of it kept for BASE2); $RUNIT.timer at +$(( (WINDOW_S - 300) / 60 )) min"
     echo "  power now: $(pwr)(start check: $POWER_WANT W on every GPU, all equal); MemAvailable now $MEMAV GiB (guardian floor $MIN_AVAIL_GIB GiB after the stop)"
     echo "  1 checks: production loaded, every GPU process its engine, conflicts again; $RUNIT.timer + $GUNIT.service armed; strata.service stopped; GPUs free; guardian (temp > $MAX_TEMP_C C for $HOT_S s, MemAvailable < $MIN_AVAIL_GIB GiB, user@1000 pressure full >= $PRESSURE_ABORT twice, disk < $MIN_DISK_RUN_GIB GiB, production back, GPU process outside strata-bench.scope, power.limit change) and watchdog (the abort point) started; first arm $PROBE_ARM with the early probe"
