@@ -1,0 +1,27 @@
+From 1a654245a727b2b09e4b27d336f9bfa985dd4c8f Mon Sep 17 00:00:00 2001
+From: havok2-htwo <havok2-htwo@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 00:32:00 +0100
+Subject: [PATCH 4/4] perf3 L5: stage-part length check only where the direct
+ give-back runs (slot_copy_direct too; Gemini-Neon #23504)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/program/generate.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index 3a3af010..fe28467b 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -16274,7 +16274,7 @@ int main(int argc, char** argv) {
+             // L5 (Gemini-Neon #23485): the restore derives the pooled row and ple_prev from each part's ids,
+             // so a part whose ids differ from the checkpoint's would restore another position.  Only checked
+             // with the switch on, so the default path stays exactly today's.
+-            if (at != nullptr && slot_giveback_direct)
++            if (at != nullptr && slot_copy_direct && slot_giveback_direct)
+                 for (const auto& part : at->stage_parts)
+                     if (part.ids.size() != at->ids.size()) { e = "a checkpoint stage part of another length"; return false; }
+ #if defined(STRATA_GPU_METAL)
+-- 
+2.43.0
+
