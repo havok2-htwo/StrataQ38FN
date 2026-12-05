@@ -29,6 +29,7 @@ EXE_OLD=$R/Strata/engine/strata-212q50-l1amq-ba7a7d32
 EXE=$R/Strata/engine/strata-212q50-l5-1a654245; EXE_SHA=${EXE_SHA:-494e2257}
 BUILD_NEW=$R/Strata-212q50-l5/build; BUILD_REF=$R/Strata-212q50-l1a/build-mmq
 SPLIT=12,25,37
+GB_LINE='STRATA_SLOT_GIVEBACK_DIRECT=1 (verify=0, slot copy direct=1)'   # the l5 binary's startup line
 REF_WIN=${REF_WIN:-$L/results/l5-window-20261205-053000}; REF_ARM=L5
 SMOKE=$L/v31_smoke.py; VPY=$R/Strata/.venv/bin/python
 HUB=http://192.168.20.119:7420/api/threads/12/messages
@@ -86,7 +87,9 @@ while read -r u _; do [ -n "$u" ] && GUARD_FAIL+=("$u is active (a window?)"); d
 systemctl --user cat strata.service 2>/dev/null | grep -q "^WorkingDirectory=$SRV\$" || GUARD_FAIL+=("strata.service does not run from $SRV")
 if [ ${#GUARD_FAIL[@]} -gt 0 ]; then
     for g in "${GUARD_FAIL[@]}"; do log "guard: $g"; done
-    [ "$DRY" = 1 ] && log "guard: a real run would refuse now (dry run continues)" || { log "not deploying: guard"; exit 1; }
+    if [ "$DRY" = 1 ]; then log "guard: a real run would refuse now (dry run continues)"
+    elif [ "$MODE" = rollback ]; then log "guard: WARN only - --rollback goes ahead (a return to $BASE must not be blocked; review wf_a14256e6)"
+    else log "not deploying: guard"; exit 1; fi
 else log "guard: no window / bench unit active, strata.service runs from $SRV"; fi
 
 # ---------------------------------------------------------------- gate (the deploy-perf3 gate, sourced from it)
@@ -179,7 +182,7 @@ def flat(d, p=""):
 fa, fb = flat(a), flat(b)
 diff = sorted(k for k in set(fa) | set(fb) if fa.get(k, "<absent>") != fb.get(k, "<absent>"))
 for k in diff: print(f"    {k}: deploy {fa.get(k, '<absent>')!r} | arm {fb.get(k, '<absent>')!r}")
-ok = set(diff) <= {"port", "log", "env.STRATA_CONV_TIER_DIR", "exe"}
+ok = set(diff) <= {"port", "log", "env.STRATA_CONV_TIER_DIR"}   # exe must equal the measured L5 arm's (review wf_a14256e6)
 print(f"==> config vs {sys.argv[2]}: differs in {', '.join(diff) or 'nothing'} {'PASS' if ok else 'FAIL'}")
 sys.exit(0 if ok else 1)
 PY
@@ -191,6 +194,9 @@ if [ "$DRY" = 1 ]; then
     gate "$REF_WIN/$REF_ARM/engine.log" 0 "$SPLIT" "$MIN_FREE_MIB" "$CAPTURE_FLOOR_MIB" "$G/a.json" boot | sed 's/^/  self-test ('"$REF_ARM"' engine.log, want PASS): /' || true
     echo "  self-test: $REF_ARM engine.log: startup line '$(grep -am1 -o 'STRATA_SLOT_GIVEBACK_DIRECT=1 (verify=0, slot copy direct=1)' "$REF_WIN/$REF_ARM/engine.log" || echo MISSING)', MMQ '$(grep -am1 -o '48 of 48 layers' "$REF_WIN/$REF_ARM/engine.log" || echo MISSING)', path=direct-ckpt lines $(grep -ac 'path=direct-ckpt' "$REF_WIN/$REF_ARM/engine.log" || true) (want > 0)"
     rm -rf "$G"
+    OFF=0; LOG_T=$REF_WIN/$REF_ARM/engine.log
+    echo "  self-test: GIVEBACK gate expression on the full $REF_ARM engine.log ($(stat -c %s "$LOG_T") bytes, OFF 0): $( [ "$(tail -c +$((OFF+1)) "$LOG_T" | grep -acF "$GB_LINE" || true)" -ge 1 ] && echo PASS || echo FAIL)"
+    unset OFF LOG_T
     cat <<EOF
   plan (not run; launch the real run with: $L/perf3/deploy-l5.sh --detach):
     1. hub post start; byte offset of $LOG
@@ -219,13 +225,14 @@ gate "$LOG" "$OFF" "$SPLIT" "$MIN_FREE_MIB" "$CAPTURE_FLOOR_MIB" "$G" boot || ro
 ES=$(grep -am1 'engine started:' < <(tail -c +"$((OFF + 1))" "$LOG") || true)
 if [ "$(tail -c +$((OFF+1)) "$LOG" | grep -ac 'reads resident experts in place.*: 48 of 48 layers')" -ge 1 ]; then log "MMQ in place: 48 of 48 layers"; else rollback "the new run does not log 'MMQ ... 48 of 48 layers'"; fi
 case "$ES" in *"$EXE "*) log "new run: ${ES:0:140}" ;; *) rollback "the new run's engine is not $(basename "$EXE")" ;; esac
-if tail -c +$((OFF+1)) "$LOG" | grep -aq 'STRATA_SLOT_GIVEBACK_DIRECT=1 (verify=0, slot copy direct=1)'; then log "L5 on: STRATA_SLOT_GIVEBACK_DIRECT=1 (verify=0, slot copy direct=1)"
-else rollback "the new run does not log 'STRATA_SLOT_GIVEBACK_DIRECT=1 (verify=0, slot copy direct=1)'"; fi
+# count to EOF (grep -c): 'tail | grep -q' under pipefail + trap '' PIPE fails falsely on a log > ~100 KB (review wf_a14256e6)
+if [ "$(tail -c +$((OFF+1)) "$LOG" | grep -acF "$GB_LINE" || true)" -ge 1 ]; then log "L5 on: STRATA_SLOT_GIVEBACK_DIRECT=1 (verify=0, slot copy direct=1)"
+else rollback "the new run does not log '$GB_LINE'"; fi
 src=0; "$VPY" -I "$SMOKE" --url "$URL" --model "$MODEL" --label "deploy-l5-$TS" || src=$?
 [ "$src" = 0 ] || rollback "v31_smoke.py FAIL (rc $src)"
-# speed gate (Gemini-Neon #23509): cold ~8k-token reads must run at p1pace speed (>= 5000 tok/s there; the 15/48 binary ~2100)
+# speed gate (Gemini-Neon #23509): cold ~14k-token reads at l1amq speed (deploy 01:02: 6573 tok/s; window arms ~7100-7170; a 15/48 build ~2500)
 SG=$(python3 -I "$L/perf3/speed_gate.py" "$URL" "$MODEL" 3 2>&1) || true
-log "speed gate: $SG (want >= ${MIN_READ_TOKS:-4500}; perf3 calibration 2026-12-05 00:58: 6526 tok/s at ~14k tokens; the 15/48 build ~2500)"
+log "speed gate: $SG (want >= ${MIN_READ_TOKS:-4500}; l1amq deploy 2026-12-05 01:02: 6573 tok/s at ~14k tokens; a 15/48 build ~2500)"
 SPD=$(echo "$SG" | sed -n 's/^SPEED \([0-9]*\) .*/\1/p'); SPD=${SPD:-0}
 [ "$SPD" -ge "${MIN_READ_TOKS:-4500}" ] || rollback "speed gate FAIL: $SG"
 
@@ -244,7 +251,15 @@ if [ "$WATCH_MIN" -gt 0 ]; then
         sleep 15; done
     gate "$LOG" "$OFF" "$SPLIT" "$MIN_FREE_MIB" "$CAPTURE_FLOOR_MIB" "$G" final || rollback "final gate FAIL after the watch (see $G)"
 else log "watch skipped (--no-watch)"; fi
-log "INFO: give-back paths so far: direct-ckpt $(tail -c +"$((OFF + 1))" "$LOG" | grep -ac 'path=direct-ckpt' || true), host-ckpt $(tail -c +"$((OFF + 1))" "$LOG" | grep -ac 'path=host-ckpt' || true) (incl. after-verify-err), direct $(tail -c +"$((OFF + 1))" "$LOG" | grep -ac 'path=direct ' || true), host $(tail -c +"$((OFF + 1))" "$LOG" | grep -ac 'path=host ' || true)"
+NEWLOG=$(tail -c +"$((OFF + 1))" "$LOG")
+n_dc=$(grep -ac 'path=direct-ckpt' <<< "$NEWLOG" || true); n_hc=$(grep -ac 'path=host-ckpt' <<< "$NEWLOG" || true)
+n_d=$(grep -ac 'path=direct ' <<< "$NEWLOG" || true); n_h=$(grep -ac 'path=host ' <<< "$NEWLOG" || true)
+n_err=$(grep -aciE 'giveback.*(error|ERR|fail)|cuda error' <<< "$NEWLOG" || true)
+log "INFO: give-back paths so far: direct-ckpt $n_dc, host-ckpt $n_hc (incl. after-verify-err), direct $n_d, host $n_h; giveback/CUDA error lines $n_err"
+if [ "$n_hc" -gt 0 ] || [ "$n_err" -gt 0 ]; then
+    log "WARN: L5 is on but $n_hc host-ckpt give-backs / $n_err error lines - not a rollback (the host path is today's behaviour), look at the engine log"
+    post "deploy-l5 $TS: WARN host-ckpt $n_hc, giveback/CUDA error lines $n_err after the watch (no rollback; see $LOGF)"; fi
+unset NEWLOG
 DEPLOYING=0; trap - EXIT INT TERM
 log "l5 live: PASS - production.json -> $TARGET"
 post "deploy-l5 $TS: PASS - production on $TARGET (l5-1a654245, STRATA_SLOT_GIVEBACK_DIRECT=1); rollback: $ROLLBACK_CMD"
