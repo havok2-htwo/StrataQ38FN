@@ -1,0 +1,39 @@
+[01:00:35] deploy-l1amq deploy watch=15 min; log /media/raid0/StrataQ38FN/linux/results/deploy-l1amq-20261205-010035.log
+[01:00:35] guard: no window / bench unit active, strata.service runs from /media/raid0/StrataQ38FN/Strata-143-prod
+[01:00:35] production.json -> T16-212q-v31-prod262r-vision-cpu-perf3.json; server /media/raid0/StrataQ38FN/Strata-143-prod @ 07322ee1
+[01:00:35] engine strata-212q50-l1amq-ba7a7d32 sha256 73afec0e6329aa8a
+[01:00:35] build options: all STRATA_* equal to p1pace's (40 options; ORCA_Q4KS_MMQ STRATA_ORCA_Q4KS_MMQ:BOOL=ON)
+[01:00:35] tier dir /media/raid0/strata-kvspill: 865 GiB free (want >= 550; the tier keeps a 64 GiB reserve)
+[01:00:35] config /media/raid0/StrataQ38FN/linux/configs/T16-212q-v31-prod262r-vision-cpu-l1amq.json.new written (sha256 c0815e5d7f9415f5); diff vs T16-212q-v31-prod262r-vision-cpu-perf3.json:
+    84a85
+    >   "STRATA_PARK_CKPT_CANCEL": "1",
+    105c106
+    <  "exe": "/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-p1pace-43299e95",
+    ---
+    >  "exe": "/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l1amq-ba7a7d32",
+    env.STRATA_CONV_TIER_DIR: deploy '/media/raid0/strata-kvspill' | arm '/media/raid0/strata-kvspill-bench/l1a/CANCEL'
+    exe: deploy '/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l1amq-ba7a7d32' | arm '/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l1a-ba7a7d32'
+    log: deploy '/media/raid0/StrataQ38FN/Strata/strata-unsloth-ud-iq4_xs.log' | arm '/media/raid0/StrataQ38FN/linux/results/l1a-window-20261203-193953/CANCEL/engine.log'
+    port: deploy 8080 | arm 8091
+==> config vs /media/raid0/StrataQ38FN/linux/results/l1a-window-20261203-193953/CANCEL/config.json: differs in env.STRATA_CONV_TIER_DIR, exe, log, port PASS
+[01:00:35] engine log /media/raid0/StrataQ38FN/Strata/strata-unsloth-ud-iq4_xs.log (1173826802 bytes); model qwen3.8-flash-next-unsloth-ud-iq4_xs
+[01:00:35] stop strata.service
+[01:00:56] production.json -> T16-212q-v31-prod262r-vision-cpu-l1amq.json
+[01:00:56] start strata.service
+[01:02:16] loaded after 80 s
+==> gate (boot): split 12,25,37 (want 12,25,37); no-loan GiB free CUDA0 5.13 CUDA1 2.83 CUDA2 3.04 CUDA3 4.40; borrow lines 0; experts resident 100 % / hit path 24576; lanes [4, '0,3,6,9']; MiB free loaded 3760/1407/1625/2637 (floor 1100); lowest capture 1349 MiB (112 lines, floor 900); engine starts 1; drop_park not logged (protocol INFO only): skipped PASS
+[01:02:16] MMQ in place: 48 of 48 layers
+[01:02:16] new run: [strata] 2026-12-05 01:00:58 engine started: /media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l1amq-ba7a7d32 --serve --pack /media/raid0
+a) ok  {"ttft": 0.15, "events": 1, "content": "OK", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 19, "completion_tokens": 2, "total_tokens": 21, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+b) ok  {"ttft": 0.44, "events": 1, "content": "{\"ok\":true}", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 97, "completion_tokens": 6, "total_tokens": 103, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+c) ok  {"ttft": 0.26, "events": 28, "content": "", "calls": [{"id": "call_9df37852415d4757b672b9ee", "name": "get_time", "args": "{}"}], "finish": "tool_calls", "usage": {"prompt_tokens": 287, "completion_tokens": 39, "total_tokens": 326, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 101}
+d) ok  {"ttft": 0.23, "events": 55, "content": "Es ist **08:01 Uhr**.", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 329, "completion_tokens": 56, "total_tokens": 385, "prompt_tokens_details": {"cached_tokens": 282}}, "reasoning_chars": 178}
+e) ok  {"ttft": 0.14, "events": 127, "content": "17", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 73, "completion_tokens": 128, "total_tokens": 201, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 294}
+f) ok  {"ttft": 0.21, "events": 1, "content": "Rot", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 42, "completion_tokens": 2, "total_tokens": 44, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+==> smoke deploy-l1a-20261205-010035: a=ok b=ok c=ok d=ok e=ok f=ok PASS
+[01:02:25] speed gate: SPEED 6573 tok/s median of 3 (14321 tok in 2.15 s; 14201 tok in 2.16 s; 14229 tok in 2.18 s) (want >= 4500; perf3 calibration 2026-12-05 00:58: 6526 tok/s at ~14k tokens; the 15/48 build ~2500)
+[01:02:25] watch: 15 min of serving from now (MainPID 2514250, NRestarts 0)
+==> gate (final): split 12,25,37 (want 12,25,37); no-loan GiB free CUDA0 5.13 CUDA1 2.83 CUDA2 3.04 CUDA3 4.40; borrow lines 0; experts resident 100 % / hit path 24576; lanes [4, '0,3,6,9']; MiB free loaded 3760/1407/1625/2637 (floor 1100); lowest capture 1349 MiB (120 lines, floor 900); engine starts 1; drop_park not logged (protocol INFO only): skipped PASS
+[01:17:27] INFO: capture stopped lines with ckpt_cancel=1 so far: 0 (need a solo->batch switch)
+[01:17:27] l1a live: PASS - production.json -> T16-212q-v31-prod262r-vision-cpu-l1amq.json
+rollback command: /media/raid0/StrataQ38FN/linux/perf3/deploy-l1amq.sh --rollback --detach
