@@ -309,7 +309,7 @@ if [ "$(cnt_F "$LOG" "$OFF" "$GB_LINE")" -ge 1 ]; then log "L5 still on: $GB_LIN
 src=0; "$VPY" -I "$SMOKE" --url "$URL" --model "$MODEL" --label "deploy-l6-$TS" || src=$?
 [ "$src" = 0 ] || rollback "v31_smoke.py FAIL (rc $src)"
 # speed gate (Gemini-Neon #23509): cold ~14k-token reads at production speed (L6 window arm 7118 tok/s; a 15/48 build ~2500)
-SG=$(python3 -I "$L/perf3/speed_gate.py" "$URL" "$MODEL" 3 2>&1) || true
+SG=$(python3 -I "$L/perf3/speed_gate.py" "$URL" "$MODEL" 3 --engine-log "$LOG" 2>&1) || true
 log "speed gate: $SG (want >= ${MIN_READ_TOKS:-4500}; L6 window arm 2026-12-05: 7118 tok/s at ~14k tokens; a 15/48 build ~2500)"
 SPD=$(echo "$SG" | sed -n 's/^SPEED \([0-9]*\) .*/\1/p'); SPD=${SPD:-0}
 [ "$SPD" -ge "${MIN_READ_TOKS:-4500}" ] || rollback "speed gate FAIL: $SG"

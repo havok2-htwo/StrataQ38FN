@@ -254,7 +254,7 @@ else rollback "the new run does not log '$GB_LINE'"; fi
 src=0; "$VPY" -I "$SMOKE" --url "$URL" --model "$MODEL" --label "deploy-l5-$TS" || src=$?
 [ "$src" = 0 ] || rollback "v31_smoke.py FAIL (rc $src)"
 # speed gate (Gemini-Neon #23509): cold ~14k-token reads at l1amq speed (deploy 01:02: 6573 tok/s; window arms ~7100-7170; a 15/48 build ~2500)
-SG=$(python3 -I "$L/perf3/speed_gate.py" "$URL" "$MODEL" 3 2>&1) || true
+SG=$(python3 -I "$L/perf3/speed_gate.py" "$URL" "$MODEL" 3 --engine-log "$LOG" 2>&1) || true
 log "speed gate: $SG (want >= ${MIN_READ_TOKS:-4500}; l1amq deploy 2026-12-05 01:02: 6573 tok/s at ~14k tokens; a 15/48 build ~2500)"
 SPD=$(echo "$SG" | sed -n 's/^SPEED \([0-9]*\) .*/\1/p'); SPD=${SPD:-0}
 [ "$SPD" -ge "${MIN_READ_TOKS:-4500}" ] || rollback "speed gate FAIL: $SG"
