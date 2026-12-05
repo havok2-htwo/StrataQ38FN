@@ -1,0 +1,126 @@
+From 75c2f059dc315066437d32eed39695e3bc01b00a Mon Sep 17 00:00:00 2001
+From: havok2-htwo <havok2-htwo@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:36:36 +0100
+Subject: [PATCH] perf3 L6: STRATA_GIVEBACK_MOVE=1 - a give-back of all it
+ holds moves the slot's own checkpoints also when the request runs alone or in
+ another slot (giveback_plan move_always; off by default; startup line;
+ slot_chain_test)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/strata/program/slot_chain.hpp |  9 ++++++---
+ src/program/generate.cpp              | 22 +++++++++++++++++++++-
+ tests/program/slot_chain_test.cpp     | 20 ++++++++++++++++++++
+ 3 files changed, 47 insertions(+), 4 deletions(-)
+
+diff --git a/include/strata/program/slot_chain.hpp b/include/strata/program/slot_chain.hpp
+index d0a6950c..0341e97c 100644
+--- a/include/strata/program/slot_chain.hpp
++++ b/include/strata/program/slot_chain.hpp
+@@ -140,7 +140,10 @@ inline SlotPick scan_slot(const Slot& sl, bool idle_source, bool chain_on, size_
+ /// from this one, and parks it when it is overwritten).  hand_checks (STRATA_GIVEBACK_CHECKS): the slot gave back
+ /// everything it holds, so its own checkpoints come along too - not from a yielded read the slot keeps (`partial`
+ /// still set: it goes on with them later).  hand_move: moved, because the request is admitted to that same slot,
+-/// whose admission drops them; otherwise copied, so the untouched slot can still serve a sibling from them.
++/// whose admission drops them; otherwise copied, so the untouched slot can still serve a sibling from them -
++/// unless move_always (STRATA_GIVEBACK_MOVE, perf3 L6): moved then too.  A weekday log (2026-12-03/04): 96.8 % of those
++/// copies (~119 MB of host vectors, ~60-110 ms on the serve thread) were never read before the slot was overwritten; the
++/// slot keeps its end (sl.ids) as a source, only its own shorter checkpoints go to the main session.
+ struct GiveBack {
+     bool discard_park = false;
+     bool move_chain = false;
+@@ -148,11 +151,11 @@ struct GiveBack {
+     bool hand_move = false;
+ };
+ inline GiveBack giveback_plan(bool slot_park_on, Source from, bool giveback_on, bool partial_after,
+-                              bool admitted_here) {
++                              bool admitted_here, bool move_always = false) {
+     GiveBack g;
+     g.discard_park = g.move_chain = slot_park_on && from != Source::chain;
+     g.hand_checks = giveback_on && from == Source::end && !partial_after;
+-    g.hand_move = g.hand_checks && admitted_here;
++    g.hand_move = g.hand_checks && (admitted_here || move_always);
+     return g;
+ }
+ 
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index fe28467b..ff93d17d 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -729,6 +729,17 @@ bool giveback_checks_env() {
+     }();
+     return on;
+ }
++// STRATA_GIVEBACK_MOVE=1 (read once; off by default; perf3 L6, Fable-5.2 #23586): with STRATA_GIVEBACK_CHECKS, a slot
++// that gave back all it holds MOVES its own checkpoints into the main session also when the request runs alone or in
++// another slot (giveback_plan's move_always) - no ~119 MB copy per checkpoint on the serve thread.  The bytes the main
++// session gets are the same; the slot only loses its shorter checkpoints as a later source (its end stays).
++bool giveback_move_env() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_GIVEBACK_MOVE");
++        return v && v[0] != '\0' && v[0] != '0';
++    }();
++    return on;
++}
+ // STRATA_MSG_CKPT_TAIL=N (read once; off by default): a prompt read also checkpoints in front of its last message (the
+ // <|im_start|> before the turn boundary) when that message is at most N tokens and the prefix at least 8192, on every
+ // layout (a layer split too) and as an ordinary checkpoint, not the evict-first tail kind of
+@@ -16125,6 +16136,15 @@ int main(int argc, char** argv) {
+             return true;
+         }();
+         (void) slot_giveback_said;
++        // STRATA_GIVEBACK_MOVE (perf3 L6): once at startup, whether it takes effect (it needs STRATA_GIVEBACK_CHECKS)
++        static const bool giveback_move_said = [] {
++            if (!giveback_move_env()) return false;
++            std::fprintf(stderr, "strata batch: STRATA_GIVEBACK_MOVE=1 (%s)\n",
++                         giveback_checks_env() ? "a give-back of all it holds moves its own checkpoints"
++                                               : "ignored: STRATA_GIVEBACK_CHECKS is off");
++            return true;
++        }();
++        (void) giveback_move_said;
+         // the last copy_from_slot's path and its session copy's time (the give-back line's): "direct" / "host" for a
+         // give-back of all the slot holds (no checkpoint: not what L5 changes), "direct-ckpt" / "host-ckpt" from a
+         // checkpoint (`at`), "host-ckpt-after-verify-err"; verify_ms < 0: no verify ran
+@@ -20143,7 +20163,7 @@ int main(int argc, char** argv) {
+                         slot_park_on, slot_ck_chain ? sch::Source::chain : slot_ck != nullptr ? sch::Source::own
+                                                                                             : sch::Source::end,
+                         giveback_checks_env(), bs[(size_t) slot_source].partial || (read_yield_on && was_partial),
+-                        admit_slot == slot_source);
++                        admit_slot == slot_source, giveback_move_env());
+                     // (STRATA_READ_YIELD: the checkpoints of the read the pin goes on with move - no second copy stays in
+                     // the slot)
+                     const bool move_cks =
+diff --git a/tests/program/slot_chain_test.cpp b/tests/program/slot_chain_test.cpp
+index 9cfbabee..d7c71fa1 100644
+--- a/tests/program/slot_chain_test.cpp
++++ b/tests/program/slot_chain_test.cpp
+@@ -395,6 +395,26 @@ int main() {
+         check(g.hand_checks && !g.hand_move, "plan: alone or into another slot: copied (the slot can still serve them)");
+         g = sc::giveback_plan(false, S::end, true, false, false);
+         check(g.hand_checks && !g.discard_park, "plan: without STRATA_SLOT_PARK: handed over, no image to drop");
++        // STRATA_GIVEBACK_MOVE (move_always): moved alone or into another slot too; never more than hand_checks allows
++        for (int park = 0; park < 2; ++park)
++            for (int on = 0; on < 2; ++on)
++                for (int part = 0; part < 2; ++part)
++                    for (int here = 0; here < 2; ++here)
++                        for (S from : {S::end, S::own, S::chain}) {
++                            const sc::GiveBack m = sc::giveback_plan(park, from, on, part, here, true);
++                            const sc::GiveBack o = sc::giveback_plan(park, from, on, part, here, false);
++                            check(m.hand_move == m.hand_checks, "move_always: moved exactly when handed over");
++                            check(m.hand_checks == o.hand_checks && m.discard_park == o.discard_park &&
++                                      m.move_chain == o.move_chain,
++                                  "move_always changes nothing but hand_move");
++                            if (o.hand_move) check(m.hand_move, "move_always: what moved before still moves");
++                        }
++        g = sc::giveback_plan(true, S::end, true, false, false, true);
++        check(g.hand_checks && g.hand_move, "plan: STRATA_GIVEBACK_MOVE: alone or into another slot: moved");
++        g = sc::giveback_plan(true, S::end, true, true, false, true);
++        check(!g.hand_checks && !g.hand_move, "plan: STRATA_GIVEBACK_MOVE: a yielded read the slot keeps keeps them");
++        g = sc::giveback_plan(true, S::chain, true, false, false, true);
++        check(!g.hand_move, "plan: STRATA_GIVEBACK_MOVE: a chain hit never moves (the slot keeps its conversation)");
+     }
+     if (failures != 0) return EXIT_FAILURE;
+     std::printf("slot_chain_test: ok\n");
+-- 
+2.43.0
+
