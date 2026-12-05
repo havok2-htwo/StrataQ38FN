@@ -12,6 +12,13 @@ data of the l6s window:
       --self-test renders A / A2 / A3 with production's own server template + tokenizer and asserts it.
   (2) --sib-only: no T1 / T2 / full cells - per sibling size only the warm-up + the sibling cell; --probe then checks the
       first sibling size's reps 0-1 (step 1 valid and A2 reused >= A's turn checkpoint in at least one, else exit 3).
+  (3) --full32-reps N (l6s round 3, amended before any data 2026-12-05, Codex-Astra #23618; only with --sib-only; the
+      window passes it in the timed arms BASE / L6 / BASE2, FULL32_REPS default 12, never in VL6 / HBASE): BEFORE the
+      sibling cell, the l6 window's full controls (one_full, unchanged: A = D + qf(r) thinking off + B -> A's slot gives
+      back 'all it holds, and N checkpoint(s) of its own') at FULL32_SIZE 32000 - a warm-up (cold read of D, untimed)
+      + N controls -> gb.json 'full32' {size, warm, full: [...], skipped, trimmed}.  gb.json's args keep sizes '' /
+      reps 0 / full_reps 0 (the sibling-only expected sets are unchanged); the summary judges (path) and (a) at 32K on
+      this block with the l6 window's rules unchanged.  The sibling cell itself is unchanged.
 Original description of l6_giveback_bench.py follows.
 
 l6_giveback_bench.py - the give-back scenarios of the L6 window (window-l6.sh).  A copy of l5_giveback_bench.py (the
@@ -106,7 +113,7 @@ from its send - 50 ms to its end + --hold s (STATE_HASH is written before DONE, 
              "full r of N", "sibling r of N"): the summary counts the keys an arm did not reach as missing, never as FAIL.
 Output: --out JSON + '==> ' lines.
 """
-import argparse, importlib.util, json, os, re, signal, statistics, sys, threading, time, urllib.parse
+import argparse, contextlib, importlib.util, io, json, os, re, shutil, signal, statistics, sys, threading, time, urllib.parse
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -154,6 +161,7 @@ SIB_THINK = False                # A, A2 and A3 of the sibling cell: ONE thinkin
                                  # system turn (thinking not off) sits at the top of the prompt: mixed flags share 1 token.
 SIB_Q_TAIL = 7                   # thinking off: A's prompt ends '<|im_start|>assistant\n<think>\n\n</think>\n\n' = 7 tokens after
                                  # its turn checkpoint (generate.cpp turn_at = the last <|im_start|>); --self-test renders it
+FULL32_SIZE = 32000               # l6s round 3: the 32K full-control block's size (D = conv(run_id, 32000), as the l6 window)
 SRV_DIR = Path(os.environ.get("L6S_SRV", "/media/raid0/StrataQ38FN/Strata-143-win"))   # production's server checkout 07322ee1
 PROD_JSON = Path(os.environ.get("L6S_PROD_JSON", "/media/raid0/StrataQ38FN/linux/configs/production.json"))
 MIN_REPS = 10                    # a size starts only when warm-up + this many reps still fit (path proof: >= 10 per cell)
@@ -512,13 +520,23 @@ def sib_size_s(a, size):
     return warm_s(a, size) + a.pause + a.sib_reps * sib_rep_s(a, size)
 
 
+def full32_on(a):
+    """l6s round 3: the 32K full-control block runs (--sib-only and --full32-reps >= 1)"""
+    return bool(getattr(a, "sib_only", False) and getattr(a, "full32_reps", 0))
+
+
+def full32_block_s(a):
+    """the 32K full-control block as full32_block() runs it: warm-up + 1 pause + N x one_full()"""
+    return (warm_s(a, FULL32_SIZE) + a.pause + a.full32_reps * full_s(a, FULL32_SIZE)) if full32_on(a) else 0.0
+
+
 def size_need(a, size):
     """a size starts only when its warm-up + min(MIN_REPS, --reps) reps + the priming rep fit"""
     return warm_s(a, size) + (min(MIN_REPS, a.reps) + 1) * rep_s(a, size) + 15
 
 
 def est(a):
-    return int(sum(size_s(a, s) for s in sizes_of(a)) + sum(sib_size_s(a, s) for s in sib_sizes_of(a)) + 10)
+    return int(sum(size_s(a, s) for s in sizes_of(a)) + full32_block_s(a) + sum(sib_size_s(a, s) for s in sib_sizes_of(a)) + 10)
 
 
 def left(a):
@@ -656,6 +674,41 @@ def one_full(a, m, tail, size, r, d):
                a_hash_why=hash_why(ah, adl, an, "A "))
     time.sleep(a.pause)
     return rec
+
+
+# ---- l6s round 3: the 32K full-control block (timed arms, before the sibling cell) ----------------------------------------
+def full32_block(a, m, tail, res):
+    """warm-up of D = conv(run_id, 32000) (cold read, untimed) + a.full32_reps x one_full() (the l6 window's full control,
+    unchanged) -> res['full32'].  A control starts only while it fits before the deadline (else 'trimmed')."""
+    size = FULL32_SIZE
+    need = warm_s(a, size) + a.pause + full_s(a, size) + 15
+    F = res["full32"] = {"size": size, "reps_planned": a.full32_reps, "full": [], "skipped": False}
+    if left(a) < need:
+        say(f"==> gb {size // 1000}K full block: SKIP (needs ~{need:.0f} s, {left(a):.0f} s left before the deadline) WARN")
+        F["skipped"] = True
+        return F
+    d = conv(a.run_id, size)
+    w = PB.request(a.url, body(m, d + [ASK_WARM], 1, False), 900)     # cold read, untimed
+    F["warm"] = PB.slim(w)
+    say(f"  [gb {size // 1000}K full block] warm: {w.get('prompt_tokens')} tokens in {w['dur']:.1f} s {w.get('err') or ''}")
+    time.sleep(a.pause)
+    for r in range(a.full32_reps):
+        if left(a) < full_s(a, size) + 10:
+            say(f"==> gb {size // 1000}K full block: deadline - {r} of {a.full32_reps} done WARN")
+            F.setdefault("trimmed", []).append(f"full32 {r} of {a.full32_reps}")
+            break
+        fr = one_full(a, m, tail, size, r, d)
+        F["full"].append(fr)
+        say(f"  [gb {size // 1000}K full block {r}] {'ok' if fr['valid'] else fr['why']}"
+            + (f" ({fr['gb']['tokens']} tok {fr['gb']['total_ms']} ms path {fr['gb'].get('path')} copy {fr['gb'].get('copy_ms')}"
+               f" {fr['gb'].get('what')})" if fr.get("gb") else ""))
+    ok = [x for x in F["full"] if x["valid"]]
+    own = [x for x in ok if re.match(r"all it holds, and \d+ checkpoints? of its own", x["gb"].get("what") or "")]
+    mv = sum(1 for x in own if (x["gb"].get("what") or "").endswith(", moved"))
+    p50 = pct([x["gb"]["total_ms"] for x in own], 50)
+    say(f"==> gb {size // 1000}K full block: {len(ok)} of {len(F['full'])} valid, {len(own)} own-checkpoint ({mv} moved), total ms p50 "
+        f"{'-' if p50 is None else f'{p50:.1f}'} (own-checkpoint) INFO")
+    return F
 
 
 # ---- the SIBLING cell ------------------------------------------------------------------------------------------------
@@ -849,6 +902,8 @@ def run(a, out):
                     + (f" ({fr['gb']['tokens']} tok {fr['gb']['total_ms']} ms path {fr['gb'].get('path')} copy {fr['gb'].get('copy_ms')})" if fr.get("gb") else ""))
             for ln in size_line(size, S["reps"], S["full"]):
                 say(ln)
+        if full32_on(a):
+            full32_block(a, m, tail, res)            # l6s round 3: BEFORE the sibling cell (timed arms only)
         if sib_sizes_of(a):
             res["sib"] = {}
         for size in sib_sizes_of(a):
@@ -942,8 +997,12 @@ def speed(a, out):
 
 def plan(a):
     if getattr(a, "sib_only", False):
-        L = [f"gb SIB_ONLY: no T1 / T2 / full cells; sibling sizes {', '.join(f'{s // 1000}K' for s in sib_sizes_of(a))}, key "
+        L = [f"gb SIB_ONLY: no T1 / T2 cells{'; full controls only in the 32K block (below)' if full32_on(a) else ', no full controls'}; sibling sizes {', '.join(f'{s // 1000}K' for s in sib_sizes_of(a))}, key "
              f"run_id/sib/<size>, warm-up + {a.sib_reps} reps each (~{est(a)} s)",
+             (f"  FIRST (l6s round 3) the 32K full-control block: warm-up of D = run_id/{FULL32_SIZE} + {a.full32_reps} full controls "
+              f"(A = D + qf(r) thinking off, {a.a_tokens} tokens; B ({a.fb_tokens} tokens) {a.b_after} s after A's first text ends "
+              f"first -> A's slot gives back all it holds and its own checkpoint(s)) ~{full32_block_s(a):.0f} s; then the sibling cell"
+              if full32_on(a) else "  no 32K full-control block (--full32-reps 0: an untimed arm)"),
              f"  step 1 A = D + qs(r) thinking {'on' if SIB_THINK else 'off'} {a.a_tokens} tokens + B ({a.fb_tokens}) {a.b_after} s after A's "
              f"first text -> S_A gives back all it holds and its own checkpoint; C (~1500 cold foreign tokens, {SIB_C_TOKENS}) parks A; "
              f"A2 = D + qs(r) + fixed reply + follow-up ({a.fu_tokens} tokens, thinking {'on' if SIB_THINK else 'off'} = A's flag: "
@@ -1334,6 +1393,70 @@ def self_test():
     so = argparse.Namespace(**dict(vars(nsib), sib_only=True, probe=True, engine_log=None, url="http://127.0.0.1:8091"))
     chk(sizes_of(so) == [] and est(so) == int(sib_size_s(so, 32000) + sib_size_s(so, 9000) + 10) and est(so) < est(nsib),
         f"l6s --sib-only: no T1 / T2 / full cells, estimate = the sibling cell only (~{est(so)} s for 32K + 9K x {so.sib_reps})")
+    # l6s round 3: the 32K full-control block (timed arms): time model, plan, order (before the sibling cell), gb.json 'full32'
+    so32 = argparse.Namespace(**dict(vars(so), full32_reps=12))
+    fb = full32_block_s(so32)
+    chk(full32_block_s(so) == 0 and not full32_on(argparse.Namespace(**dict(vars(nsib), full32_reps=12)))
+        and abs(fb - (warm_s(so32, 32000) + so32.pause + 12 * full_s(so32, 32000))) < 1e-9 and 60 < fb < 140
+        and est(so32) == int(fb + sib_size_s(so32, 32000) + sib_size_s(so32, 9000) + 10),
+        f"l6s round 3: the 32K full block (12 controls) adds ~{fb:.0f} s per timed arm (est {est(so)} -> {est(so32)} s); "
+        f"only with --sib-only; 0 reps = none (the untimed arms)")
+    calls, real_of, real_sr, real_rq = [], one_full, sib_rep, PB.request
+    g_ = globals()
+
+    def st_full(a_, m_, t_, size_, r_, d_):
+        calls.append(("full", size_, r_, d_[0]["content"][:40] == conv(a_.run_id, size_)[0]["content"][:40]))
+        w_ = "all it holds, and 1 checkpoint of its own" + (", moved" if r_ % 2 else "")
+        return {"size": size_, "rep": r_, "role": "full", "valid": True, "why": "",
+                "gb": {"kind": "gb", "cls": "full", "slot": 0, "tokens": size_ + 200, "what": w_, "total_ms": 100.0 + r_,
+                       "path": "direct", "copy_ms": 1.0}}
+
+    def st_sib(a_, m_, t_, size_, r_, d_):
+        calls.append(("sib", size_, r_, None))
+        it = {"source": "slot-turn-same-slot", "source_detail": "", "ttft_s": 0.1, "why": "", "ok": True}
+        return {"size": size_, "rep": r_, "role": "sib", "valid": True, "why": "", "s_a": 3, "c": {"parked_tokens": 1, "parked_main": True},
+                "a2": dict(it), "a3": dict(it), "q_est": 1, "a2_past_q": True, "valid_all": True}
+
+    def st_req(url, b, timeout=900, **kw):
+        calls.append(("warm", len(json.dumps(b["messages"])), None, None))
+        return {"t_send": time.time(), "t_end": time.time(), "dur": 0.0, "err": None, "prompt_tokens": 32000}
+    tmpd = Path(os.environ.get("TMPDIR", "/tmp")) / f"l6s-gb-selftest-{os.getpid()}"
+    tmpd.mkdir(parents=True, exist_ok=True)
+    rr = {}
+    try:
+        g_["one_full"], g_["sib_rep"], PB.request = st_full, st_sib, st_req
+        for nm, extra in (("on", dict(full32_reps=12, deadline=time.time() + 3600)), ("off", dict(full32_reps=0, deadline=time.time() + 3600)),
+                          ("skip", dict(full32_reps=12, deadline=time.time() + 20))):
+            calls.clear()
+            ra_ = argparse.Namespace(**dict(vars(so), label=nm, run_id="selftest", model="m", pause=0.0, hold=0.0, probe=False,
+                                            **dict(extra, sizes="", reps=0, full_reps=0)))    # (as main() sets them under --sib-only)
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_ = run(ra_, str(tmpd / f"{nm}.json"))
+            rr[nm] = (rc_, json.loads((tmpd / f"{nm}.json").read_text()), list(calls))
+    except Exception as e:  # noqa: BLE001
+        rr["err"] = f"{type(e).__name__}: {e}"
+    finally:
+        g_["one_full"], g_["sib_rep"], PB.request = real_of, real_sr, real_rq
+        shutil.rmtree(tmpd, ignore_errors=True)
+    if "err" in rr:
+        chk(False, f"l6s round 3: run() with the 32K full block against stubs: {rr['err']}")
+    else:
+        rc1, g1, c1 = rr["on"]
+        kinds = [c[0] for c in c1]
+        first_sib = kinds.index("sib") if "sib" in kinds else -1
+        chk(rc1 == 0 and g1["full32"]["size"] == 32000 and len(g1["full32"]["full"]) == 12 and not g1["full32"]["skipped"]
+            and [c[2] for c in c1 if c[0] == "full"] == list(range(12)) and all(c[1] == 32000 and c[3] for c in c1 if c[0] == "full")
+            and kinds[0] == "warm" and first_sib > max(i for i, k in enumerate(kinds) if k == "full")
+            and sum(1 for k in kinds if k == "sib") == 12 and g1["sizes"] == {} and g1["args"]["full_reps"] == 0
+            and g1["args"]["sizes"] == "" and g1["args"]["full32_reps"] == 12,
+            f"l6s round 3: run() --sib-only --full32-reps 12: warm-up + 12 full controls at 32K (D = conv(run_id, 32000)) BEFORE "
+            f"the sibling cell (12 sibling reps unchanged), gb.json 'full32', sizes {{}} / args sizes '' / full_reps 0 ({kinds[:3]}...)")
+        rc2, g2, c2 = rr["off"]
+        chk(rc2 == 0 and "full32" not in g2 and not any(c[0] == "full" for c in c2) and sum(1 for c in c2 if c[0] == "sib") == 12,
+            "l6s round 3: --full32-reps 0 (untimed arms): no full block, the sibling cell unchanged")
+        rc3, g3, c3 = rr["skip"]
+        chk(g3.get("full32", {}).get("skipped") is True and not any(c[0] == "full" for c in c3),
+            "l6s round 3: the 32K full block is SKIPPED (recorded) when it no longer fits before the deadline")
     for line in render_check():
         chk(line[0], line[1])
     say(f"==> l6s_giveback_bench self-test: {'PASS' if not bad else 'FAIL (' + '; '.join(bad) + ')'}")
@@ -1369,6 +1492,8 @@ def main():
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--sib-sizes", default="", help="the SIBLING cell's sizes (comma list; empty = no sibling cell)")
     ap.add_argument("--sib-reps", type=int, default=0, help="SIBLING reps per size (0 = no sibling cell)")
+    ap.add_argument("--full32-reps", type=int, default=0, help="l6s round 3: with --sib-only, the 32K full-control block "
+                    "(N full controls at 32000 before the sibling cell; 0 = none)")
     ap.add_argument("--sib-only", action="store_true", help="l6s: only the sibling cell (no T1 / T2 / full cells; "
                     "gb.json args: sizes '', reps 0, full_reps 0)")
     a = ap.parse_args()
@@ -1379,6 +1504,9 @@ def main():
         if not a.sib_reps or not sib_sizes_of(a):
             say("--sib-only needs --sib-sizes and --sib-reps >= 1")
             return 2
+    if a.full32_reps < 0 or (a.full32_reps and not a.sib_only):
+        say("--full32-reps N >= 0, only with --sib-only (l6s round 3: the 32K full-control block)")
+        return 2
     try:
         s = sizes_of(a)
         assert (s or a.sib_only) and all(x >= 1000 for x in s) and a.reps >= 0 and a.full_reps >= 0 and a.pause >= 0.5 and 0.3 <= a.hold <= 3

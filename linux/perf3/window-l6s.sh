@@ -13,6 +13,10 @@
 # /media/raid0/strata-kvspill-bench/l6s, l6s-restore.timer / l6s-guard.service.  Every safety mechanism of window-l6.sh is
 # unchanged; the conflict check also waits for the diag chain (strata-diagchain*, strata-window-diag*, diag-restore*,
 # diag-guard*), so l6s never pre-empts a queued diag window.
+# l6s round 3 (amended before any data, 2026-12-05; Codex-Astra #23618 - the l6 window's (a) 32K was INCONCLUSIVE on a
+# BASE / BASE2 drift of 20.8 %): the TIMED arms BASE / L6 / BASE2 run a 32K full-control block BEFORE the sibling cell
+# (the bench's one_full at 32000: warm-up + FULL32_REPS 12 controls, --full32-reps; VL6 / HBASE do not), and the summary
+# judges (path) and (a) at 32K on it with the l6 window's rules unchanged; the l6s verdict needs them too.
 #   L6_EXE=/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l6-75c2f059 L6_SHA_WANT=c80bb794 EARLIEST_START=09:00 \
 #       LATEST_END=22:30 ./window-l6s.sh --dry-run
 #   systemctl --user reset-failed strata-window-l6s 2>/dev/null
@@ -118,7 +122,7 @@
 #   env: L6_EXE (required), L6_SHA_WANT, DRY_DIR, ARMS, WINDOW_S, RESERVE, ARM_CAP, POWER_WANT, EARLIEST_START, LATEST_END, PLAN_MAX_PCT,
 #        CONFLICT_WAIT_S, GB_SIZES, GB_REPS, GB_FULL_REPS, GB_VREPS, GB_VFULL_REPS, SIB_VREPS, GB_PAUSE, GB_HOLD, PRESSURE_ABORT, MIN_DISK_RUN_GIB, GB_T1_TOK, GB_B_TOK,
 #        GB_B_AFTER, GB_FU_TOK, GB_A_TOK, GB_FB_TOK, SPEED_REPS, SPEED_TOK, BASE_GATE, BASE_GATE_MIN_N, BASE_GATE_MIN_FULL, MIN_AVAIL_GIB,
-#        MAX_TEMP_C, HOT_S, MIN_DISK_GIB, SRV, SIB_SIZES, SIB_REPS
+#        MAX_TEMP_C, HOT_S, MIN_DISK_GIB, SRV, SIB_SIZES, SIB_REPS, FULL32_REPS
 #   results: linux/results/l6-window-<timestamp>/ (window.log, summary.md, <arm>/{config.json,arm.json,gate.json,
 #            power.csv,power-load.csv,marks.txt,speed.json,gb.json,engine.log,server.out,...})
 set -u
@@ -144,7 +148,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 ARMS=${ARMS:-BASE L6 BASE2 VL6 HBASE}                         # l6s round 2: VL6 HBASE mandatory (a real run refuses fewer)
-WINDOW_S=${WINDOW_S:-3000}; RESERVE=${RESERVE:-900}           # outage cap incl. the restore; no step after WINDOW_S - RESERVE
+WINDOW_S=${WINDOW_S:-3600}; RESERVE=${RESERVE:-900}           # outage cap incl. the restore; no step after WINDOW_S - RESERVE
                                                               # (l6s round 2: 3000, was 2700 - with VL6 / HBASE the arms need ~1854 s + the stop, > 1800)
                                                               # (900 as the vLLM window: INT + 30 s, kill -k 120, free_gpus <= 150 s, production's load ~95-115 s)
 ARM_CAP=${ARM_CAP:-2400}                                      # per arm hard cap (s); expected times: arm_est
@@ -166,13 +170,14 @@ GB_SIZES=${GB_SIZES:-128000,64000,32000,9000}; GB_REPS=${GB_REPS:-13}; GB_FULL_R
 GB_PAUSE=${GB_PAUSE:-2.0}; GB_HOLD=${GB_HOLD:-0.8}; GB_T1_TOK=${GB_T1_TOK:-64}; GB_B_TOK=${GB_B_TOK:-128}; GB_B_AFTER=${GB_B_AFTER:-0.1}
 GB_FU_TOK=${GB_FU_TOK:-32}; GB_A_TOK=${GB_A_TOK:-160}; GB_FB_TOK=${GB_FB_TOK:-16}
 SIB_SIZES=${SIB_SIZES:-32000 9000}; SIB_REPS=${SIB_REPS:-6}  # the SIBLING cell (timed arms; l6s: the only cell)
+FULL32_REPS=${FULL32_REPS:-12}                                # l6s round 3: the 32K full-control block, timed arms only, before the sibling cell
 GB_VFULL_REPS=${GB_VFULL_REPS:-3}; SIB_VREPS=${SIB_VREPS:-2}   # untimed VL6 / HBASE: sibling reps (the moved path; l6s round 2: 2; GB_VFULL_REPS unused, --sib-only)
 SPEED_REPS=${SPEED_REPS:-0}; SPEED_TOK=${SPEED_TOK:-14000}
 GB_COMMON="--pause $GB_PAUSE --hold $GB_HOLD --t1-tokens $GB_T1_TOK --b-tokens $GB_B_TOK --b-after $GB_B_AFTER --fu-tokens $GB_FU_TOK --a-tokens $GB_A_TOK --fb-tokens $GB_FB_TOK"
 # (l6s: no --sizes - --sib-only sets sizes '' / reps 0 / full_reps 0 in the bench anyway; GB_SIZES / GB_REPS / GB_FULL_REPS /
 #  GB_VREPS / GB_VFULL_REPS are kept for the self-test's defaults check only and are not passed)
-GB_ARGS_T="$GB_COMMON --sib-only --sib-sizes $(echo $SIB_SIZES | tr ' ' ,) --sib-reps $SIB_REPS"   # timed arms (l6s: the sibling cell only)
-GB_ARGS_U="$GB_COMMON --sib-only --sib-sizes $(echo $SIB_SIZES | tr ' ' ,) --sib-reps $SIB_VREPS"   # untimed arms (VL6, HBASE)
+GB_ARGS_T="$GB_COMMON --sib-only --sib-sizes $(echo $SIB_SIZES | tr ' ' ,) --sib-reps $SIB_REPS --full32-reps $FULL32_REPS"   # timed arms (l6s: the 32K full block (round 3), then the sibling cell)
+GB_ARGS_U="$GB_COMMON --sib-only --sib-sizes $(echo $SIB_SIZES | tr ' ' ,) --sib-reps $SIB_VREPS"   # untimed arms (VL6, HBASE: no 32K full block)
 BASE_GATE=${BASE_GATE:-1}; BASE_GATE_MIN_N=${BASE_GATE_MIN_N:-10}; BASE_GATE_MIN_FULL=${BASE_GATE_MIN_FULL:-8}
 SMIQ=index,power.limit,power.draw,temperature.gpu,clocks.sm,memory.used,memory.free,utilization.gpu,clocks_event_reasons.active
 STAMP=$(date +%Y%m%d-%H%M%S); TAG=l6s$(date +%m%d%H%M)       # TAG: prompt key (same for every arm)
@@ -492,7 +497,7 @@ export PY DS GBB L OUT TIER TPORT TAG MEMMAX PROD_LIMITS SPLIT_MIN_FREE_MIB SMIQ
 summarize() {
     "$PY" -I -B "$SUM" summary --sib-only --dir "$OUT" --arms "$DONE_ARMS" --planned "$RUN_ARMS" --tag "$TAG" > "$OUT/summary.md" 2>&1 \
         || log "l6s_summary failed (see $OUT/summary.md)"
-    { echo; echo "Limits of this window: each arm starts a fresh test server with an empty tier dir (far from production's RAM floor and its checkpoint-pool history); sibling-only window (l6s): no full controls / T2 cells, so (path) (a) (b) are not decided here (the l6 window's); the sibling setups (A + B) run batch; STATE_HASH covers stage 0 only; the sibling cell has one parked conversation and one cold foreign request per rep, not production's cache pressure."; } >> "$OUT/summary.md"
+    { echo; echo "Limits of this window: each arm starts a fresh test server with an empty tier dir (far from production's RAM floor and its checkpoint-pool history); l6s window: the sibling cell + (round 3) a 32K full-control block in BASE / L6 / BASE2 only, so (path) and (a) are decided at 32K only, (b) and the T2 cells not at all (the l6 window's); the sibling setups (A + B) run batch; STATE_HASH covers stage 0 only; the sibling cell has one parked conversation and one cold foreign request per rep, not production's cache pressure."; } >> "$OUT/summary.md"
     cat "$OUT/summary.md" >> "$OUT/window.log"
     grep -E '^==> (decide|slot restore failed|CUDA error|\((path|a|b|c|sib|sib-[a-z]+)\))' "$OUT/summary.md" | sed 's/^/    /' | tee -a "$OUT/window.log"
     log "summary: $OUT/summary.md"; }
@@ -675,7 +680,7 @@ PYEOF
     { echo "SERVER_DIR=$SRV"; for kv in $SRVENV; do echo "$kv"; done; } > "$d/server.env"
     echo "$SPLIT_PROD" > "$d/split"
     return 0; }
-cfg_line() { log "    [cfg] $1: exe $(basename "$(cfg_exe "$OUT/$1/config.json")"), server $(sed -n 's/^SERVER_DIR=//p' "$OUT/$1/server.env"), split $(cat "$OUT/$1/split"), changes vs production: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["changes"])' "$OUT/$1/arm.json"); gb: $(untimed "$1" && echo "untimed (sibling only: $SIB_SIZES x $SIB_VREPS, STATE_HASH)" || echo "timed (sibling only: $SIB_SIZES x $SIB_REPS)")"; }
+cfg_line() { log "    [cfg] $1: exe $(basename "$(cfg_exe "$OUT/$1/config.json")"), server $(sed -n 's/^SERVER_DIR=//p' "$OUT/$1/server.env"), split $(cat "$OUT/$1/split"), changes vs production: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["changes"])' "$OUT/$1/arm.json"); gb: $(untimed "$1" && echo "untimed (sibling only: $SIB_SIZES x $SIB_VREPS, STATE_HASH; no 32K full block)" || echo "timed (32K full block x $FULL32_REPS, then sibling: $SIB_SIZES x $SIB_REPS)")"; }
 mkarm_named() {
     case $1 in
         BASE|BASE2) mkarm "$1"  "$PEXE" ;;
@@ -792,12 +797,17 @@ if [ "$DRY" = 1 ]; then
     r=$(systemctl --user show strata.service -p ExecStart --value 2>/dev/null | grep -oE '(path|argv\[\])=[^;}]*' | grep -c .)
     [ "$r" = 2 ] && echo "  self-test: unit_fp hashes ExecStart's path + argv only: PASS" || { echo "  self-test: unit_fp ExecStart fields $r, want 2 FAIL"; exit 1; }
     me_alive $$ && ! me_alive 1 && echo "  self-test: me_alive (own start time; a reused PID is not this script): PASS" || { echo "  self-test: me_alive FAIL"; exit 1; }
-    r=$(sed -n "/^L6_EXE=/p; /^ARMS=/p; /^WINDOW_S=/p; /^POWER_WANT=/p; /^EARLIEST_START=/p; /^NIGHT_CUT=/p; /^GB_SIZES=/p; /^SIB_SIZES=/p; /^GB_VFULL_REPS=/p; /^BASE_GATE=/p; /^SPEED_REPS=/p; /^GB_ARGS_T=/p; /^GB_ARGS_U=/p" "$0" | tr '\n' ' ')
-    case $r in *'L6_SHA_WANT:-c80bb794}'*'ARMS:-BASE L6 BASE2 VL6 HBASE}'*'WINDOW_S:-3000}'*'RESERVE:-900}'*'POWER_WANT:-380}'*'EARLIEST_START:-04:00}'*'LATEST_END:-10:00}'*'NIGHT_CUT=23:00 '*'GB_SIZES:-128000,64000,32000,9000}'*'GB_REPS:-13}'*'GB_FULL_REPS:-12}'*'GB_VREPS:-3}'*'SIB_SIZES:-32000 9000}'*'SIB_REPS:-6}'*'GB_VFULL_REPS:-3}'*'SIB_VREPS:-2}'*'SPEED_REPS:-0}'*'GB_ARGS_T="$GB_COMMON --sib-only '*'GB_ARGS_U="$GB_COMMON --sib-only '*'BASE_GATE:-1}'*'BASE_GATE_MIN_N:-10}'*'BASE_GATE_MIN_FULL:-8}'*)
-        echo "  self-test: defaults (l6s) L6_SHA_WANT c80bb794, ARMS 'BASE L6 BASE2 VL6 HBASE' (VL6 / HBASE mandatory), WINDOW_S 3000 (50 min incl. restore), RESERVE 900, 380 W, 04:00-10:00, night cut 23:00 (fixed), --sib-only in timed and untimed args (no T2 / full cells), sibling 32K 9K x 6 (timed) / x 2 (untimed), no speed step: PASS" ;;
+    r=$(sed -n "/^L6_EXE=/p; /^ARMS=/p; /^WINDOW_S=/p; /^POWER_WANT=/p; /^EARLIEST_START=/p; /^NIGHT_CUT=/p; /^GB_SIZES=/p; /^SIB_SIZES=/p; /^FULL32_REPS=/p; /^GB_VFULL_REPS=/p; /^BASE_GATE=/p; /^SPEED_REPS=/p; /^GB_ARGS_T=/p; /^GB_ARGS_U=/p" "$0" | tr '\n' ' ')
+    case $r in *'L6_SHA_WANT:-c80bb794}'*'ARMS:-BASE L6 BASE2 VL6 HBASE}'*'WINDOW_S:-3600}'*'RESERVE:-900}'*'POWER_WANT:-380}'*'EARLIEST_START:-04:00}'*'LATEST_END:-10:00}'*'NIGHT_CUT=23:00 '*'GB_SIZES:-128000,64000,32000,9000}'*'GB_REPS:-13}'*'GB_FULL_REPS:-12}'*'GB_VREPS:-3}'*'SIB_SIZES:-32000 9000}'*'SIB_REPS:-6}'*'FULL32_REPS:-12}'*'GB_VFULL_REPS:-3}'*'SIB_VREPS:-2}'*'SPEED_REPS:-0}'*'GB_ARGS_T="$GB_COMMON --sib-only '*'--full32-reps $FULL32_REPS"'*'GB_ARGS_U="$GB_COMMON --sib-only '*'BASE_GATE:-1}'*'BASE_GATE_MIN_N:-10}'*'BASE_GATE_MIN_FULL:-8}'*)
+        echo "  self-test: defaults (l6s) L6_SHA_WANT c80bb794, ARMS 'BASE L6 BASE2 VL6 HBASE' (VL6 / HBASE mandatory), WINDOW_S 3600 (60 min incl. restore), RESERVE 900, 380 W, 04:00-10:00, night cut 23:00 (fixed), --sib-only in timed and untimed args (no T2 / full cells), sibling 32K 9K x 6 (timed) / x 2 (untimed), 32K full block x 12 (timed only, l6s round 3), no speed step: PASS" ;;
         *) echo "  self-test: defaults not as decided ($r) FAIL"; exit 1 ;; esac
     case " $GB_ARGS_T $GB_ARGS_U " in *" --sizes "*) echo "  self-test: --sizes still in the gb args FAIL"; exit 1 ;;
         *) echo "  self-test: no --sizes in the sib-only gb args (the bench sets sizes '' under --sib-only anyway): PASS" ;; esac
+    # l6s round 3: the 32K full block in the timed args only; its time is in the timed estimate
+    { case " $GB_ARGS_T " in *" --full32-reps $FULL32_REPS "*) true ;; *) false ;; esac && case " $GB_ARGS_U " in *" --full32-reps "*) false ;; *) true ;; esac \
+        && [ "$FULL32_REPS" -ge 8 ] && [ "$GB_EST_T" -gt "$("$PY" -I -B "$GBB" --estimate ${GB_ARGS_T% --full32-reps*})" ]; } \
+        && echo "  self-test: l6s round 3: --full32-reps $FULL32_REPS in the timed gb args only (BASE / L6 / BASE2; not VL6 / HBASE), >= 8 (the (a) n floor), timed estimate $GB_EST_T s incl. the block (+$(( GB_EST_T - $("$PY" -I -B "$GBB" --estimate ${GB_ARGS_T% --full32-reps*}) )) s): PASS" \
+        || { echo "  self-test: l6s round 3 full block args / estimate (T: $GB_ARGS_T; U: $GB_ARGS_U; FULL32_REPS $FULL32_REPS) FAIL"; exit 1; }
     # l6s round 2: the diag chain and the diag window's units are conflicts (l6s never pre-empts a queued diag window)
     r=0; for u in 'strata-window*' '*-restore.timer' '*-restore.service' '*-guard.service' 'vllm-kv-*' 'vllm-qwen4-*' \
                   'strata-diagchain*' 'strata-window-diag*' 'diag-restore*' 'diag-guard*'; do

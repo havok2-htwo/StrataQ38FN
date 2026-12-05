@@ -22,6 +22,19 @@ l6_summary.py (left unchanged) that loads l6s_giveback_bench.py and adds --sib-o
                           such pair (any size) A2 and A3 reply sha256 and STATE_HASH (every field but mtp, ple_prev
                           included, the |dL| <= 2 picker) equal.  A difference -> FAIL; no such pair at >= 32K, or a
                           value / field missing on one -> INCONCLUSIVE; VL6 / HBASE not run -> INCONCLUSIVE.
+                       Amended before any data (2026-12-05, l6s round 3; Codex-Astra #23618: the l6 window's (a) 32K was
+                       INCONCLUSIVE - own-checkpoint full p50 BASE 152.9 / L6 82.2 / BASE2 126.6 ms, BASE / BASE2 drift
+                       20.8 % > 10 %; README-l6s.md): the timed arms BASE / L6 / BASE2 run a 32K full-control block BEFORE
+                       the sibling cell (the bench's one_full, FULL32_REPS 12; gb.json 'full32'), and --sib-only judges it
+                       with the l6 window's rules UNCHANGED (same constants, the same code path copied):
+                          (path) 32K full block - on its own-checkpoint full controls: BASE / BASE2 0 % moved, L6 >= 90 %
+                          (MOVED_MIN) moved; else INCONCLUSIVE (an arm without data too).
+                          (a) 32K full block - own-checkpoint 'in X ms' p50: < A_MIN_N (8) valid own-checkpoint fulls in an
+                          arm, or BASE / BASE2 drift > A_DRIFT (10 %), or no data -> INCONCLUSIVE; L6 > max(BASE, BASE2) x
+                          1.05 + 5 ms -> FAIL; L6 <= min(BASE, BASE2) - 40 ms -> PASS; else INCONCLUSIVE (no gain shown).
+                       The l6s verdict = sibling rules + the (c) sibling pair rule + (path) / (a) 32K full block + global;
+                       all must pass (the R1 prerequisite demotes only sibling FAILs, never an (a) FAIL).  VL6 / HBASE
+                       do not run the block.
   --base-gate --sib-only   rc 1 (stop) unless: gb.json present, the bench's sibling probe ok (if it ran), MMQ 48 of 48,
                        and at every sibling size >= 32K >= SIB_MIN_VALID (5) counted reps with >= SIB_DECIDABLE_MIN (70 %)
                        of them A2 from slot S_A's turn checkpoint (below 32K: a note).  Without it the verdict could only be
@@ -290,6 +303,26 @@ class Arm:
     def full_totals(self, size):
         return [x["gb"]["total_ms"] for x in self.fulls_own(size)]
 
+    # ---- l6s round 3: the 32K full-control block (gb.json 'full32'; timed arms only)
+    def f32(self):
+        """valid full controls of the 32K block (with their give-back line)"""
+        F = (self.gb or {}).get("full32") or {}
+        return [x for x in F.get("full", []) if x.get("valid") and x.get("gb")]
+
+    def f32_own(self):
+        """(path) / (a) on the block: valid fulls whose line is 'all it holds, and N checkpoint(s) of its own[, moved]'"""
+        return [x for x in self.f32() if own_moved(x["gb"].get("what")) is not None]
+
+    def f32_totals(self):
+        return [x["gb"]["total_ms"] for x in self.f32_own()]
+
+    def f32_meta(self):
+        F = (self.gb or {}).get("full32")
+        if F is None:
+            return "not run"
+        return (f"{len(F.get('full', []))} of {F.get('reps_planned', '?')} run" + (" (skipped)" if F.get("skipped") else "")
+                + (f" (trimmed: {', '.join(F['trimmed'])})" if F.get("trimmed") else ""))
+
     def own_lines(self):
         """every 'all it holds, and N checkpoint(s) of its own[, moved]' line of the engine log -> [moved bool]"""
         return [m for m in (own_moved(x.get("what")) for x in self.kinds("gb") if x["cls"] == "full") if m is not None]
@@ -510,6 +543,77 @@ def parse_map(s):
     return m
 
 
+def a_rule(lbl, s, b1, b2, l6, ns):
+    """(a) at one size, the l6 window's rule unchanged (copied from summary()'s per-size loop): -> (line, status, criterion);
+    status PASS / FAIL / INCONCLUSIVE / INFO (INFO only below LARGE)"""
+    big = s >= LARGE
+    if None in (b1, b2, l6):
+        return (f"==> (a) {lbl}: BASE {f(b1)} / BASE2 {f(b2)} / L6 {f(l6)} ms - missing {'INCONCLUSIVE' if big else '(small cell) INFO'}",
+                "INCONCLUSIVE" if big else "INFO", f"(a) {lbl} no data")
+    drift = max(b1, b2) / min(b1, b2) - 1 if min(b1, b2) > 0 else float("inf")
+    hi = max(b1, b2) * (1 + A_FAIL_TOL) + A_FAIL_ABS
+    gain = min(b1, b2) - A_GAIN_MS
+    head = (f"==> (a) {lbl}: L6 p50 {l6:.1f} ms vs BASE {b1:.1f} / BASE2 {b2:.1f} ms ({l6 - min(b1, b2):+.1f} ms vs the "
+            f"faster; own-checkpoint n {ns['BASE']}/{ns['BASE2']}/{ns['L6']}; drift {drift * 100:.1f} %)")
+    weak = min(ns.values()) < A_MIN_N or drift > A_DRIFT
+    why = (f"own-checkpoint fulls {ns} (want >= {A_MIN_N} each)" if min(ns.values()) < A_MIN_N
+           else f"BASE / BASE2 drift {drift * 100:.1f} % > {A_DRIFT * 100:.0f} %") if weak else ""
+    if big and weak:
+        return f"{head}: {why} INCONCLUSIVE", "INCONCLUSIVE", f"(a) {lbl} {why}"
+    if l6 > hi:
+        return f"{head}: above max x {1 + A_FAIL_TOL:.2f} + {A_FAIL_ABS:.0f} = {hi:.1f} ms FAIL", "FAIL", f"(a) {lbl} slower"
+    if big:
+        good = l6 <= gain
+        return (f"{head}: want <= min - {A_GAIN_MS:.0f} = {gain:.1f} ms {'PASS' if good else 'INCONCLUSIVE (no gain shown)'}",
+                "PASS" if good else "INCONCLUSIVE", f"(a) {lbl}" + ("" if good else " no gain"))
+    return (f"{head}: small cell, not above {hi:.1f} ms{f' ({why}: info only below {LARGE // 1000}K)' if weak else ''} INFO",
+            "INFO", f"(a) {lbl}")
+
+
+def full32_rules(A, need, p, ok, inc, fail):
+    """l6s round 3 (before any data; Codex-Astra #23618): (path) and (a) of the l6 window, unchanged, on the 32K
+    full-control block of the timed arms (gb.json 'full32')"""
+    s = GB.FULL32_SIZE
+    lbl = f"{kname(s)} full block"
+    # (path): the l6 window's code on the block's own-checkpoint fulls
+    path_ok = True
+    if need("L6"):
+        fl = [own_moved(it["gb"].get("what")) for it in A["L6"].f32_own()]
+        mv = sum(1 for m in fl if m)
+        share = mv / len(fl) if fl else None
+        good = share is not None and share >= MOVED_MIN
+        p(f"==> (path) L6 {lbl}: {mv} of {len(fl)} own-checkpoint full controls moved ({'-' if share is None else f'{share * 100:.1f} %'}, "
+          f"want >= {MOVED_MIN * 100:.0f} %; block {A['L6'].f32_meta()}) {'PASS' if good else 'INCONCLUSIVE'}")
+        path_ok = path_ok and good
+    else:
+        p(f"==> (path) L6 {lbl}: not run INCONCLUSIVE")
+        path_ok = False
+    for n in ("BASE", "BASE2"):
+        if not need(n):
+            p(f"==> (path) {n} {lbl}: not run INCONCLUSIVE")
+            path_ok = False
+            continue
+        fl = [own_moved(it["gb"].get("what")) for it in A[n].f32_own()]
+        mv = sum(1 for m in fl if m)
+        good = mv == 0                               # (the l6 window's rule as is; an empty block fails (a)'s n floor)
+        p(f"==> (path) {n} {lbl}: {mv} of {len(fl)} own-checkpoint full controls moved (want 0: copied; block {A[n].f32_meta()}) "
+          f"{'PASS' if good else 'INCONCLUSIVE'}")
+        path_ok = path_ok and good
+    (ok if path_ok else inc).append(f"(path) {lbl}")
+    no = {n: len(A[n].f32()) - len(A[n].f32_own()) for n in TIMED if need(n)}
+    if any(no.values()):
+        p(f"==> info (a) {lbl}: valid fulls without own checkpoint (not in (a) / (path)): "
+          f"{' / '.join(f'{k} {v}' for k, v in no.items())} INFO")
+    # (a): the l6 window's rule at 32K (a_rule = its per-size code)
+    b1, b2, l6 = (med(A["BASE"].f32_totals()) if need("BASE") else None,
+                  med(A["BASE2"].f32_totals()) if need("BASE2") else None,
+                  med(A["L6"].f32_totals()) if need("L6") else None)
+    ns = {n: (len(A[n].f32_own()) if need(n) else 0) for n in TIMED}
+    line, st, crit = a_rule(lbl, s, b1, b2, l6, ns)
+    p(line)
+    {"FAIL": fail, "INCONCLUSIVE": inc, "PASS": ok}[st].append(crit)
+
+
 def summary(a):
     out = []
 
@@ -528,9 +632,10 @@ def summary(a):
 
     p(f"# L6{'s window summary (SIBLING ONLY)' if so else ' window summary'}{(' ' + a.tag) if a.tag else ''}")
     if so:
-        p("(l6s, --sib-only: judged are only the sibling rules (sib-n / sib-decidable / sib-path / sib-ttft / sib-identity) and "
-          "global validity (MMQ 48 of 48, power.limit, no restart, startup lines, slot-restore / CUDA errors); (path) (a) (b), "
-          "the T2 / full-A parts of (c) and speed are not part of this window)")
+        p("(l6s, --sib-only: judged are the sibling rules (sib-n / sib-decidable / sib-path / sib-ttft / sib-identity), the (c) "
+          "sibling move/same-slot pair, (path) and (a) on the 32K full-control block of the timed arms (l6s round 3, the l6 "
+          "window's rules unchanged) and global validity (MMQ 48 of 48, power.limit, no restart, startup lines, slot-restore / "
+          "CUDA errors); (path) / (a) at other sizes, (b), the T2 / full-A parts of (c) and speed are not part of this window)")
     if amap:
         p(f"(arm map: {', '.join(f'{k} <- {v}/' for k, v in amap.items())})")
     p()
@@ -605,6 +710,20 @@ def summary(a):
     # ---- tables
     if so:
         sizes = []                                   # l6s: no full / T2 cells (gb.json args sizes '')
+    if so:                                           # l6s round 3: the 32K full-control block (timed arms)
+        p(f"## 32K full-control block (l6s round 3; timed arms, before the sibling cell: 'in X ms' p50 / p95 over the own-checkpoint fulls)")
+        p("arm | block | n own (all valid) | moved | total p50 / p95 | copy p50 | A TTFT p50 ms")
+        p("--- | --- | --- | --- | --- | --- | ---")
+        for n in arms:
+            if not need(n) or (A[n].gb or {}).get("full32") is None:
+                continue
+            v = A[n].f32_own()
+            tt = [it["gb"]["total_ms"] for it in v]
+            cp = [it["gb"]["copy_ms"] for it in v if it["gb"].get("copy_ms") is not None]
+            p(f"{n} | {A[n].f32_meta()} | {len(v)} ({len(A[n].f32())}) | {sum(1 for it in v if own_moved(it['gb'].get('what')))} | "
+              f"{f(med(tt))} / {f(pct(tt, 95))} | {f(med(cp))} | "
+              f"{f(med([it['a']['ttft'] * 1000.0 for it in v if (it.get('a') or {}).get('ttft') is not None]))}")
+        p()
     if not so:
         p("## Full give-backs (the controls: 'in X ms' p50 / p95 over the own-checkpoint fulls, n, moved)")
         p("size | arm | n own (all valid) | moved | total p50 / p95 | copy p50 | A TTFT p50 ms")
@@ -638,7 +757,7 @@ def summary(a):
     # ---- (path): on the own-checkpoint full controls only (round 3, C2)
     path_ok = True
     if so:
-        pass                                         # l6s: (path) is not part of this window
+        full32_rules(A, need, p, ok, inc, fail)      # l6s round 3: (path) / (a) on the 32K full-control block only
     elif need("L6"):
         ol = A["L6"].own_lines()
         fl = [own_moved(it["gb"].get("what")) for s in sizes for it in A["L6"].fulls_own(s)]
@@ -1194,7 +1313,8 @@ def _mk(root, name, *, moved=False, full_total=None, sha=None, hashes=None, spee
         b_moved=None, probe=None, valid=None, full_moved=None, a_prompt_ms=None, sib_sizes=(32000, 9000), sib_reps=6,
         sib_src=None, sib_sha=None, sib_ttft=None, setup_ok=None, full_own=None, full_sha=None, full_hash=None, sib_hash=None,
         sib_c_err=None, sib_a3_ok=None, planned_full=None, full_valid=None, full_dL=None, sib_dL=None, stop=None,
-        skip_sizes=(), sib_skip=(), trimmed=None, sib_past=None):
+        skip_sizes=(), sib_skip=(), trimmed=None, sib_past=None, full32=0, f32_total=None, f32_moved=None, f32_own=None,
+        f32_valid=None, f32_meta=None):
     """one synthetic arm: gb.json, speed.json, engine.log (MMQ, startup lines, every give-back line, the sibling cell's
     give-back / park / cache / prompt lines), server.out, power.csv.  nfull: int or f(size).  sib_src(size, rep) ->
     'same' | 'other' | 'cache' | 'main'; sib_sha(size, rep, 'A2' | 'A3'); sib_ttft(size, rep) in s (A2).  Round 3:
@@ -1204,7 +1324,9 @@ def _mk(root, name, *, moved=False, full_total=None, sha=None, hashes=None, spee
     distance (default 0); full_moved: bool or f(size, rep); stop: gb.json partial with that stop reason; skip_sizes /
     sib_skip: cells recorded as skipped; trimmed {size: [...]} (the bench's deadline note).  l6s round 2: sib_past(size,
     rep) -> A2 reached A's turn checkpoint (default True): q_est = A2's reused - 7 (past) or + 8192 (below; a periodic
-    checkpoint)"""
+    checkpoint).  l6s round 3: full32 = N full controls of the 32K block (gb.json 'full32'; 0 = not run); f32_total(r)
+    in ms (default 90 + r % 3 with moved, else 150 + r % 3); f32_moved(r) (default moved); f32_own(r) / f32_valid(r)
+    (default True); f32_meta: extra keys of the block (skipped / trimmed)"""
     d = Path(root) / name
     d.mkdir(parents=True, exist_ok=True)
     sha = sha or (lambda s, c, r: f"{s}{c}{r}")
@@ -1274,6 +1396,21 @@ def _mk(root, name, *, moved=False, full_total=None, sha=None, hashes=None, spee
         S[str(s)] = {"reps": reps, "full": fu, "skipped": False}
         if (trimmed or {}).get(s):
             S[str(s)]["trimmed"] = trimmed[s]
+    f32 = None
+    if full32:
+        f32_total = f32_total or (lambda r: (90.0 if moved else 150.0) + (r % 3))
+        f32_moved = f32_moved or (lambda r, _m=moved: _m)
+        f32_own = f32_own or (lambda r: True)
+        f32_valid = f32_valid or (lambda r: True)
+        f32 = dict({"size": 32000, "reps_planned": full32, "full": [], "skipped": False}, **(f32_meta or {}))
+        for r in range(full32):
+            w = ("all it holds, and 1 checkpoint of its own" + (", moved" if f32_moved(r) else "")) if f32_own(r) else "all it holds"
+            fv, t = bool(f32_valid(r)), f32_total(r)
+            log.append(GBL.format(slot=0, tok=32050, what=w, ms=t, path="direct", cp=36.0))
+            f32["full"].append({"size": 32000, "rep": r, "role": "full", "valid": fv, "why": "" if fv else "A ended before B (no switch back)",
+                                "a": {"ttft": 0.33, "prompt_tokens": 32040, "completion_tokens": 160, "sha": f"f32{r}"},
+                                "gb": {"kind": "gb", "slot": 0, "tokens": 32050, "what": w, "cls": "full", "total_ms": t,
+                                       "path": "direct", "copy_ms": 36.0, "verify_ms": None} if fv else None})
     g = {"sizes": S, "args": {"sizes": ",".join(str(s) for s in sizes), "sib_sizes": ",".join(str(s) for s in sib_sizes),
                               "sib_reps": sib_reps, "reps": n,
                               "full_reps": planned_full if planned_full is not None else (nfull if not callable(nfull) else 12)}}
@@ -1317,6 +1454,9 @@ def _mk(root, name, *, moved=False, full_total=None, sha=None, hashes=None, spee
                              "c": {"req": {"err": "HTTP 500"} if sib_c_err(s, r) else {}, "parked": [GB.parse_line(pl)],
                                    "parked_main": True, "parked_tokens": s + 60}, **items})
             g["sib"][str(s)] = {"reps": reps, "skipped": False}
+    if f32 is not None:
+        g["full32"] = f32
+        g["args"]["full32_reps"] = full32
     if probe is not None:
         g["probe"] = probe
     if stop:
@@ -1695,10 +1835,10 @@ def self_test():
             return m.group(1) if m else None
         SO = dict(sizes=(), n=0, nfull=0)
 
-        def world_so(root, five=True, **kw):           # l6s round 2: VL6 / HBASE mandatory (SIB_VREPS 2)
-            _mk(root, "BASE", **dict(SO, **kw.get("base", {})))
-            _mk(root, "BASE2", **dict(SO, **kw.get("base2", {})))
-            _mk(root, "L6", **dict(SO, moved=True, move_startup=ON, **kw.get("l6", {})))
+        def world_so(root, five=True, **kw):           # l6s round 2: VL6 / HBASE mandatory (SIB_VREPS 2); round 3: 32K full block x 12 (timed)
+            _mk(root, "BASE", **dict(dict(SO, full32=12), **kw.get("base", {})))
+            _mk(root, "BASE2", **dict(dict(SO, full32=12), **kw.get("base2", {})))
+            _mk(root, "L6", **dict(dict(SO, moved=True, move_startup=ON, full32=12), **kw.get("l6", {})))
             if five:
                 _mk(root, "VL6", **dict(dict(SO, moved=True, move_startup=ON, sib_reps=2, sib_hash=sh), **kw.get("vl6", {})))
                 _mk(root, "HBASE", **dict(dict(SO, sib_reps=2, sib_hash=sh), **kw.get("hbase", {})))
@@ -1735,18 +1875,46 @@ def self_test():
             ("so_nopair", {"hbase": {"sib_src": lambda s, r: "cache"}}, True, "INCONCLUSIVE", "(c) sibling move/same-slot pair: no such pair"),
             ("so_nopairq", {"vl6": {"sib_past": lambda s, r: False}}, True, "INCONCLUSIVE", "(c) sibling move/same-slot pair: no such pair"),
             ("so_pair9", {"hbase": {"sib_src": lambda s, r: "cache" if s == 32000 else "same"}}, True, "INCONCLUSIVE", "(c) sibling move/same-slot pair"),
+            # ---- l6s round 3 (amended before any data, 2026-12-05; Codex-Astra #23618): (path) / (a) on the 32K full block
+            ("so_f32pass", {}, True, "PASS", None),
+            # the l6 window's real 32K numbers (BASE 152.9 / L6 82.2 / BASE2 126.6 ms: drift 20.8 %) -> INCONCLUSIVE
+            ("so_f32drift", {"base": {"f32_total": lambda r: 152.9}, "base2": {"f32_total": lambda r: 126.6}, "l6": {"f32_total": lambda r: 82.2}},
+             True, "INCONCLUSIVE", "(a) 32K full block BASE / BASE2 drift 20.8 % > 10 %"),
+            ("so_f32slow", {"l6": {"f32_total": lambda r: 150.0 * 1.05 + 5 + 3 + (r % 3)}}, True, "FAIL", "(a) 32K full block slower"),
+            ("so_f32nogain", {"l6": {"f32_total": lambda r: 150.0 - 20 + (r % 3)}}, True, "INCONCLUSIVE", "(a) 32K full block no gain"),
+            ("so_f32nomove", {"l6": {"f32_moved": lambda r: False}}, True, "INCONCLUSIVE", "(path) 32K full block"),
+            ("so_f32l6few", {"l6": {"f32_moved": lambda r: r >= 2}}, True, "INCONCLUSIVE", "(path) 32K full block"),   # 10 of 12 = 83 % < 90 %
+            ("so_f32basemv", {"base2": {"f32_moved": lambda r: r == 3}}, True, "INCONCLUSIVE", "(path) 32K full block"),
+            ("so_f32n", {"l6": {"f32_own": lambda r: r >= 5}}, True, "INCONCLUSIVE", "(a) 32K full block own-checkpoint fulls"),
+            ("so_f32invalid", {"base": {"f32_valid": lambda r: r >= 5}}, True, "INCONCLUSIVE", "(a) 32K full block own-checkpoint fulls"),
+            ("so_f32none", {"base2": {"full32": 0}}, True, "INCONCLUSIVE", "(a) 32K full block no data"),
+            ("so_f32n8", {"base": {"full32": 8}, "l6": {"full32": 8, "f32_meta": {"trimmed": ["full32 8 of 12"]}}}, True, "PASS", None),
+            # R1 demotes only sibling FAILs: an (a) FAIL stands when (sib-decidable) fails
+            ("so_f32r1", {"base2": {"sib_src": lambda s, r: "cache" if r < 3 else "same"}, "l6": {"f32_total": lambda r: 200.0}},
+             True, "FAIL", "(a) 32K full block slower"),
         ]
         for name, kw, five, want, needle in so_cases:
             world_so(tmp / name, five, **kw)
             t = run_so(tmp / name, "BASE L6 BASE2 VL6 HBASE" if five else "BASE L6 BASE2")
             v = vso(t)
             dl = [ln for ln in t.splitlines() if ln.startswith("==> ")]
-            clean = not any(ln.startswith(("==> (path)", "==> (a)", "==> (b)", "==> (c) identity BASE", "==> (c) full-A",
+            clean = not any(ln.startswith(("==> (b)", "==> (c) identity BASE", "==> (c) full-A",
                                            "==> (c) hash HBASE vs VL6 T2", "==> (c) hash HBASE vs VL6 full A")) for ln in dl)
+            # round 3: (path) / (a) only as the 32K full block's lines (3 (path) + 1 (a)), never at another size
+            pa = [ln for ln in dl if ln.startswith(("==> (path)", "==> (a)"))]
+            clean = clean and len(pa) == 4 and all(" 32K full block" in ln for ln in pa)
             chk(v == want and clean and (needle is None or needle in tail(t)) and "sibling rules" in t
                 and (five or "VL6 / HBASE not planned" in t),
-                f"l6s --sib-only {name}: verdict {v} (want {want}{', names ' + needle if needle else ''}); no (path) / (a) / (b) / "
-                f"T2 / full-A lines {clean}{'' if v == want else ' | ' + tail(t)[:300]}")
+                f"l6s --sib-only {name}: verdict {v} (want {want}{', names ' + needle if needle else ''}); (path) / (a) only on the 32K "
+                f"full block, no (b) / T2 / full-A lines {clean}{'' if v == want else ' | ' + tail(t)[:300]}")
+        # round 3: a_rule (the copied (a) code) on the l6 window's real 32K fulls (read-only): drift 20.8 % -> INCONCLUSIVE
+        rw = HERE.parent / "results" / "l6-window-20261205-104900"
+        if all((rw / n / "gb.json").exists() for n in TIMED):
+            RA = {n: Arm(rw, n) for n in TIMED}
+            v_ = {n: med(RA[n].full_totals(32000)) for n in TIMED}
+            ln_, st_, cr_ = a_rule("32K full", 32000, v_["BASE"], v_["BASE2"], v_["L6"], {n: len(RA[n].fulls_own(32000)) for n in TIMED})
+            chk(st_ == "INCONCLUSIVE" and "drift 20.8 % > 10 %" in cr_ and "L6 p50 82.2 ms vs BASE 152.9 / BASE2 126.6 ms" in ln_,
+                f"l6s round 3: a_rule on the l6 window's real 32K own-checkpoint fulls reproduces its (a) 32K line: {ln_[-150:]}")
         # Q1 direct: the (sib-ttft) L6 sample drops the rep below q_est; the depth INFO line is printed
         qa = Arm(tmp / "so_qttft", "L6")
         qv = qa.sib_metric(32000, "a2", "ttft", SIB_L6_SRC)
