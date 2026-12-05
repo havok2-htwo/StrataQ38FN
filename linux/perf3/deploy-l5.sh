@@ -223,7 +223,7 @@ PID0=$(systemctl --user show strata.service -p MainPID --value); NR0=$(systemctl
 G=$L/results/deploy-l5-$TS.gate.json
 gate "$LOG" "$OFF" "$SPLIT" "$MIN_FREE_MIB" "$CAPTURE_FLOOR_MIB" "$G" boot || rollback "boot gate FAIL (see $G)"
 ES=$(grep -am1 'engine started:' < <(tail -c +"$((OFF + 1))" "$LOG") || true)
-if [ "$(tail -c +$((OFF+1)) "$LOG" | grep -ac 'reads resident experts in place.*: 48 of 48 layers')" -ge 1 ]; then log "MMQ in place: 48 of 48 layers"; else rollback "the new run does not log 'MMQ ... 48 of 48 layers'"; fi
+if [ "$(tail -c +$((OFF+1)) "$LOG" | grep -ac 'reads resident experts in place.*: 48 of 48 layers' || true)" -ge 1 ]; then log "MMQ in place: 48 of 48 layers"; else rollback "the new run does not log 'MMQ ... 48 of 48 layers'"; fi
 case "$ES" in *"$EXE "*) log "new run: ${ES:0:140}" ;; *) rollback "the new run's engine is not $(basename "$EXE")" ;; esac
 # count to EOF (grep -c): 'tail | grep -q' under pipefail + trap '' PIPE fails falsely on a log > ~100 KB (review wf_a14256e6)
 if [ "$(tail -c +$((OFF+1)) "$LOG" | grep -acF "$GB_LINE" || true)" -ge 1 ]; then log "L5 on: STRATA_SLOT_GIVEBACK_DIRECT=1 (verify=0, slot copy direct=1)"
@@ -254,8 +254,8 @@ else log "watch skipped (--no-watch)"; fi
 NEWLOG=$(tail -c +"$((OFF + 1))" "$LOG")
 n_dc=$(grep -ac 'path=direct-ckpt' <<< "$NEWLOG" || true); n_hc=$(grep -ac 'path=host-ckpt' <<< "$NEWLOG" || true)
 n_d=$(grep -ac 'path=direct ' <<< "$NEWLOG" || true); n_h=$(grep -ac 'path=host ' <<< "$NEWLOG" || true)
-n_err=$(grep -aciE 'giveback.*(error|ERR|fail)|cuda error' <<< "$NEWLOG" || true)
-log "INFO: give-back paths so far: direct-ckpt $n_dc, host-ckpt $n_hc (incl. after-verify-err), direct $n_d, host $n_h; giveback/CUDA error lines $n_err"
+n_err=$(grep -aciE 'giveback.*(error|ERR|fail)|cuda error|restoring slot [0-9]+ failed' <<< "$NEWLOG" || true)   # copy_from_slot failures log 'restoring slot N failed' (Gemini-Neon #23559)
+log "INFO: give-back paths so far: direct-ckpt $n_dc, host-ckpt $n_hc (incl. after-verify-err), direct $n_d, host $n_h; giveback/CUDA/slot-restore error lines $n_err"
 if [ "$n_hc" -gt 0 ] || [ "$n_err" -gt 0 ]; then
     log "WARN: L5 is on but $n_hc host-ckpt give-backs / $n_err error lines - not a rollback (the host path is today's behaviour), look at the engine log"
     post "deploy-l5 $TS: WARN host-ckpt $n_hc, giveback/CUDA error lines $n_err after the watch (no rollback; see $LOGF)"; fi
