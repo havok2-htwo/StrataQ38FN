@@ -1,0 +1,924 @@
+From c48fb9eb2cd9138d650c6b72615136b37e8e67c5 Mon Sep 17 00:00:00 2001
+From: havok2-htwo <havok2-htwo@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:38:33 +0100
+Subject: [PATCH] perf3 L7: STRATA_CHECKS_FREE_DEFER=1 - a dropped checkpoint
+ the pool does not keep is destroyed on a bounded background thread (off by
+ default)
+
+- free_worker.hpp: BoundedFreeWorker (host-only thread "strata-free" on the aux CPUs, queue cap 64 checkpoints /
+  8 GiB, a refused one is freed synchronously as before, drain(), joined on shutdown); not the slot threads
+- the pool takes exactly what it took, in the same order (CheckpointPool::give returns whether it kept one;
+  erase_if_over); nothing new becomes poolable; only destruction is deferred
+- sites: off_path (cold / other), the cold path's checks.clear(), the give-back's checks.clear(), restore / borrow /
+  borrow-prefix / cvec / failed give-back, checkpoint_at tail + eviction overflow, slot_park_put, a slot taken over
+  at an admission or a read yield (its checks overflow and its chain)
+- RAM floor: a gate that would evict or refuse drains the queue first (park, park_after, slot_park_start,
+  slot_park_put, slot_chain, park_capture, park_capture_take; session save/load and the tier read whenever queued)
+- log only: 'strata serve: checkpoint drop: where= main_before= dropped= pooled= deferred= sync_freed= serve_ms=
+  zero_ms= queue= site=' (both arms), '... checkpoint free drain: ...', '... checkpoint free queue full: ...',
+  startup 'strata batch: STRATA_CHECKS_FREE_DEFER=1 (...)'
+- free_worker_test (caps, fallback, drain, shutdown, ConversationCheckpoint with STRATA_CONV_MMAP=1)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                         |   6 +
+ include/strata/program/free_worker.hpp | 130 ++++++++++++
+ src/program/generate.cpp               | 264 +++++++++++++++++++++++--
+ tests/program/free_worker_test.cpp     | 242 +++++++++++++++++++++++
+ 4 files changed, 621 insertions(+), 21 deletions(-)
+ create mode 100644 include/strata/program/free_worker.hpp
+ create mode 100644 tests/program/free_worker_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index acf9100e..f2b1c1f2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -446,6 +446,12 @@ if(STRATA_BUILD_TESTS)
+   add_executable(message_cut_test tests/program/message_cut_test.cpp)
+   target_include_directories(message_cut_test PRIVATE include)
+   add_test(NAME message_cut_test COMMAND message_cut_test)
++  # STRATA_CHECKS_FREE_DEFER: the bounded background free worker (caps, synchronous fallback, drain, shutdown; the
++  # engine's checkpoint type with STRATA_CONV_MMAP=1) (header-only, CPU)
++  add_executable(free_worker_test tests/program/free_worker_test.cpp)
++  target_include_directories(free_worker_test PRIVATE include)
++  target_link_libraries(free_worker_test PRIVATE Threads::Threads)
++  add_test(NAME free_worker_test COMMAND free_worker_test)
+ 
+   # the prompt planner's host-memory model (#2824): header-only, no GPU
+   add_executable(prefill_plan_test tests/program/prefill_plan_test.cpp)
+diff --git a/include/strata/program/free_worker.hpp b/include/strata/program/free_worker.hpp
+new file mode 100644
+index 00000000..12f2fb9e
+--- /dev/null
++++ b/include/strata/program/free_worker.hpp
+@@ -0,0 +1,130 @@
++// include/strata/program/free_worker.hpp - STRATA_CHECKS_FREE_DEFER (perf3 L7): a bounded background thread that
++// destroys objects the serve thread has dropped (header-only, host-only).
++//
++// A dropped conversation checkpoint that the pool (STRATA_CKPT_POOL) does not keep is freed where it is dropped: with
++// STRATA_CONV_MMAP=1 that is one munmap per running-state vector (gdn ~30 MB a stage, every stage part), ~10-15 ms a
++// checkpoint, on the serve thread in front of the next read (Fable-5.2 #23670: a cold read after a request that left
++// >= 9 main checkpoints p50 ~639 ms vs ~370 ms after 0-1).  The worker takes such an object over at the moment of
++// the drop and destroys it on its own thread; the caller goes on at once.
++//
++// Bounded: at most `max_items` objects and `max_bytes` bytes wait or are being destroyed at a time.  push() refuses
++// what does not fit (the object is left untouched: the caller frees it as before, synchronously).  drain() waits
++// until nothing waits and nothing is being destroyed (a RAM-floor decision must not see dead bytes as used).  The
++// destructor (and stop()) destroys what is left on the worker and joins it.  The worker runs no CUDA: a T whose
++// destructor needs a device context must not be handed over.  One object at a time leaves the queue, in push order.
++#pragma once
++
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <new>
++#include <thread>
++#include <utility>
++
++namespace strata::program::free_worker {
++
++struct Limits {
++    size_t max_items = 64;
++    size_t max_bytes = size_t(8) << 30;
++};
++
++/// Whether an object of `bytes` may join a queue holding `items` objects / `queued_bytes` bytes under `lim` (pure).
++inline bool fits(const Limits& lim, size_t items, size_t queued_bytes, size_t bytes) {
++    if (items >= lim.max_items) return false;
++    if (bytes > lim.max_bytes || queued_bytes > lim.max_bytes - bytes) return false;
++    return true;
++}
++
++template <class T>
++class BoundedFreeWorker {
++public:
++    /// `on_start` runs first on the worker thread (naming it, its CPU placement); it must not throw.
++    explicit BoundedFreeWorker(Limits lim, std::function<void()> on_start = {}) : lim_(lim) {
++        thread_ = std::thread([this, on_start = std::move(on_start)] {
++            if (on_start) on_start();
++            loop();
++        });
++    }
++    BoundedFreeWorker(const BoundedFreeWorker&) = delete;
++    BoundedFreeWorker& operator=(const BoundedFreeWorker&) = delete;
++    ~BoundedFreeWorker() { stop(); }
++
++    /// Takes `item` over (moved from) when it fits under both caps and the worker runs: true.  Otherwise `item` is
++    /// left as it was (false) and the caller frees it as before.  Never throws (a failed queue allocation: false).
++    bool push(T&& item, size_t bytes) {
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            if (stop_ || !fits(lim_, items_, bytes_, bytes)) {
++                ++refused_;
++                return false;
++            }
++            try {
++                q_.emplace_back(std::move(item), bytes);
++            } catch (const std::bad_alloc&) {
++                ++refused_;
++                return false;
++            }
++            ++items_;
++            bytes_ += bytes;
++            ++pushed_;
++        }
++        go_.notify_one();
++        return true;
++    }
++    /// objects waiting or being destroyed now, and their bytes
++    size_t queued() const { std::lock_guard<std::mutex> lk(mu_); return items_; }
++    size_t queued_bytes() const { std::lock_guard<std::mutex> lk(mu_); return bytes_; }
++    uint64_t pushed() const { std::lock_guard<std::mutex> lk(mu_); return pushed_; }
++    uint64_t freed() const { std::lock_guard<std::mutex> lk(mu_); return freed_; }
++    uint64_t refused() const { std::lock_guard<std::mutex> lk(mu_); return refused_; }
++    /// Waits until nothing waits and nothing is being destroyed; returns how many objects it waited for (0: none
++    /// queued, returned at once).  `bytes_out`: their bytes.
++    size_t drain(size_t* bytes_out = nullptr) {
++        std::unique_lock<std::mutex> lk(mu_);
++        const size_t n = items_;
++        if (bytes_out) *bytes_out = bytes_;
++        idle_.wait(lk, [&] { return items_ == 0; });
++        return n;
++    }
++    /// Destroys what is left (on the worker) and joins it; later pushes are refused.  Idempotent.
++    void stop() {
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            stop_ = true;
++        }
++        go_.notify_all();
++        if (thread_.joinable()) thread_.join();
++    }
++
++private:
++    void loop() {
++        std::unique_lock<std::mutex> lk(mu_);
++        for (;;) {
++            go_.wait(lk, [&] { return stop_ || !q_.empty(); });
++            if (q_.empty()) return;   // stop_ and nothing left
++            std::pair<T, size_t> e = std::move(q_.front());
++            q_.pop_front();
++            lk.unlock();
++            { T dead = std::move(e.first); }   // the destruction: off the caller's thread
++            lk.lock();
++            --items_;
++            bytes_ -= e.second;
++            ++freed_;
++            if (items_ == 0) idle_.notify_all();
++        }
++    }
++    const Limits lim_;
++    mutable std::mutex mu_;
++    std::condition_variable go_, idle_;
++    std::deque<std::pair<T, size_t>> q_;
++    size_t items_ = 0, bytes_ = 0;   // queued + the one being destroyed
++    uint64_t pushed_ = 0, freed_ = 0, refused_ = 0;
++    bool stop_ = false;
++    std::thread thread_;
++};
++
++}  // namespace strata::program::free_worker
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index a685001d..ef6ac207 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -132,6 +132,7 @@
+ #endif
+ #include "strata/program/pipe_probe.hpp"
+ #include "strata/program/slot_chain.hpp"
++#include "strata/program/free_worker.hpp"
+ #include "strata/kernels/cvec.hpp"
+ #include "strata/core/progress.hpp"
+ #include "strata/core/device.hpp"
+@@ -740,6 +741,18 @@ bool giveback_move_env() {
+     }();
+     return on;
+ }
++// STRATA_CHECKS_FREE_DEFER=1 (read once; off by default; perf3 L7, Fable-5.2 #23670, Codex-Astra #23673/#23674,
++// Gemini-Neon #23675): a checkpoint the serve path drops and the pool (STRATA_CKPT_POOL) does not keep is destroyed on a
++// bounded background thread (free_worker.hpp) instead of where it is dropped - its munmaps (STRATA_CONV_MMAP) no longer
++// stand in front of the next read.  Only what is destroyed today is handed over (the pool takes exactly what it took);
++// a full queue frees synchronously as before; a RAM-floor decision that would evict or refuse waits for the queue first.
++bool checks_free_defer_env() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_CHECKS_FREE_DEFER");
++        return v != nullptr && std::strcmp(v, "1") == 0;
++    }();
++    return on;
++}
+ // STRATA_MSG_CKPT_TAIL=N (read once; off by default): a prompt read also checkpoints in front of its last message (the
+ // <|im_start|> before the turn boundary) when that message is at most N tokens and the prefix at least 8192, on every
+ // layout (a layer split too) and as an ordinary checkpoint, not the evict-first tail kind of
+@@ -2603,12 +2616,15 @@ public:
+     bool on() const { return on_; }
+     size_t cap() const { return cap_; }
+     size_t held() { std::lock_guard<std::mutex> lk(mu_); return free_.size(); }
+-    void give(ConvCheckpoint&& c) {
+-        if (!on_ || c.gdn.empty()) return;
++    /// true: kept (c moved from).  false: not kept - c still holds its vectors (marks cleared when it was a candidate)
++    /// and is freed where its owner drops it, as before (STRATA_CHECKS_FREE_DEFER: handed to the free worker there)
++    bool give(ConvCheckpoint&& c) {
++        if (!on_ || c.gdn.empty()) return false;
+         strata::core::conversation_checkpoint_join(c.gdn.data());
+         clear_marks(c);
+         std::lock_guard<std::mutex> lk(mu_);
+-        if (free_.size() < cap_) free_.push_back(std::move(c));
++        if (free_.size() < cap_) { free_.push_back(std::move(c)); return true; }
++        return false;
+     }
+     ConvCheckpoint take() {
+         std::lock_guard<std::mutex> lk(mu_);
+@@ -2627,6 +2643,25 @@ public:
+         }
+         v.erase(v.begin() + (std::ptrdiff_t) w, v.end());
+     }
++    /// STRATA_CHECKS_FREE_DEFER: erase_if with every dropped one the pool does not keep handed to `over` at the moment
++    /// of its drop (over(c) may move it out; what it leaves is freed below, as in erase_if).  The pool gets exactly the
++    /// ones, in the order, erase_if gives it.  Returns how many were dropped and how many of those the pool kept.
++    template <class Drop, class Over>
++    std::pair<size_t, size_t> erase_if_over(std::vector<ConvCheckpoint>& v, Drop drop, Over over) {
++        size_t w = 0, dropped = 0, kept = 0;
++        for (size_t i = 0; i < v.size(); ++i) {
++            if (drop(static_cast<const ConvCheckpoint&>(v[i]))) {
++                ++dropped;
++                if (give(std::move(v[i]))) ++kept;
++                else over(v[i]);
++                continue;
++            }
++            if (w != i) v[w] = std::move(v[i]);
++            ++w;
++        }
++        v.erase(v.begin() + (std::ptrdiff_t) w, v.end());
++        return {dropped, kept};
++    }
+ private:
+     static void clear_marks(ConvCheckpoint& c) { strata::core::conversation_checkpoint_clear_marks(c); }
+     bool on_;
+@@ -13239,6 +13274,106 @@ int main(int argc, char** argv) {
+         // STRATA_CKPT_POOL: the dropped checkpoints' storage, reused.  STRATA_SLOT_CKPT_MOVE turns it on too: a moved
+         // checkpoint frees nothing at the next prune, so every save would fault in fresh pages (17 -> 40-60 ms)
+         CheckpointPool ckpt_pool(ckpt_pool_env() || slot_ckpt_move_env(), ckpt_pool_cap_env());
++        // STRATA_CHECKS_FREE_DEFER (perf3 L7): the bounded host-only thread that destroys the checkpoints the serve path
++        // drops and the pool does not keep (free_worker.hpp; not the slot threads: their FIFO holds slot captures,
++        // discards and puts, and a batch group start waits on it).  A checkpoint's destructor runs no CUDA: its vectors
++        // are pageable (ConversationAllocator: malloc or mmap, never cudaHostRegister'ed) and dev_tag is only a tag.
++        // Null with the switch off: every drop below is then the statement it was.  Joined (what is left freed) when
++        // the serve loop ends.
++        using CkFreeWorker = strata::program::free_worker::BoundedFreeWorker<ConvCheckpoint>;
++        std::unique_ptr<CkFreeWorker> ck_free;
++        if (checks_free_defer_env()) {
++            const strata::program::free_worker::Limits lim;
++            ck_free = std::make_unique<CkFreeWorker>(lim, [] {
++                strata::platform::name_this_thread("strata-free");
++                StageThreads::spread_current_thread();   // off the host's CPU: the aux CPUs (--aux-cpus) or any
++            });
++            std::fprintf(stderr, "strata batch: STRATA_CHECKS_FREE_DEFER=1 (a dropped checkpoint the pool does not keep "
++                                 "is freed on a background thread; queue cap %zu checkpoints / %zu MiB, a full queue "
++                                 "frees synchronously; RAM-floor decisions drain it first)\n",
++                         lim.max_items, lim.max_bytes >> 20);
++        }
++        // one drop's counts for the 'checkpoint drop' line (log only)
++        struct CkDrop {
++            size_t main_before = 0, dropped = 0, pooled = 0, deferred = 0, sync_freed = 0;
++            double serve_ms = 0.0, zero_ms = 0.0;
++        };
++        // (switch on) a dropped checkpoint the pool did not keep, to the worker; refused (queue full): left where it is,
++        // so its owner frees it synchronously as before
++        auto ck_defer = [&](ConvCheckpoint& c, CkDrop& d) {
++            const size_t bytes = c.bytes();
++            if (ck_free->push(std::move(c), bytes)) ++d.deferred;
++            else ++d.sync_freed;
++        };
++        // every checkpoint of `v` dropped, none pooled (the clear() or assignment it stands for), then v cleared
++        auto ck_drop_all = [&](std::vector<ConvCheckpoint>& v, CkDrop& d) {
++            d.main_before += v.size();
++            d.dropped += v.size();
++            if (ck_free) for (ConvCheckpoint& c : v) ck_defer(c, d);
++            else d.sync_freed += v.size();
++            v.clear();
++        };
++        // the LOG-ONLY line (its own; the give-back split line stays as it was).  serve_ms: the drop's time on the
++        // thread that dropped; zero_ms: session_zero with its syncs (where=cold only, else 0); queue: the worker's
++        // queue after it (0 with the switch off)
++        auto ck_drop_line = [&](const char* where, const char* site, const CkDrop& d) {
++            const size_t queue = ck_free ? ck_free->queued() : 0;
++            std::fprintf(stderr, "strata serve: checkpoint drop: where=%s main_before=%zu dropped=%zu pooled=%zu "
++                                 "deferred=%zu sync_freed=%zu serve_ms=%.2f zero_ms=%.2f queue=%zu site=%s\n",
++                         where, d.main_before, d.dropped, d.pooled, d.deferred, d.sync_freed, d.serve_ms, d.zero_ms,
++                         queue, site);
++            if (ck_free && d.sync_freed > 0)
++                std::fprintf(stderr, "strata serve: checkpoint free queue full: site=%s sync_freed=%zu queue=%zu "
++                                     "queue_mib=%zu\n", site, d.sync_freed, queue, ck_free->queued_bytes() >> 20);
++        };
++        // a clear() (or the assignment over it) of a set none of which the pool takes, with its drop line (log only;
++        // only when it dropped any)
++        auto ck_drop_other = [&](std::vector<ConvCheckpoint>& v, const char* site) {
++            const Clock::time_point td = Clock::now();
++            CkDrop d;
++            ck_drop_all(v, d);
++            d.serve_ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
++            if (d.dropped > 0) ck_drop_line("other", site, d);
++        };
++        // `sl = BSlot{}` for a slot taken over (an admission, a read that gave way): its checkpoints to the pool first
++        // (STRATA_CKPT_POOL), as before; (switch on) the rest of them and its chain to the worker.  Generic: BSlot is
++        // declared further down
++        auto ck_slot_reset = [&](auto& sl, const char* site) {
++            const Clock::time_point td = Clock::now();   // (log only)
++            CkDrop d;
++            d.main_before = sl.checks.size();
++            d.dropped = sl.checks.size() + sl.chain.size();
++            if (ckpt_pool.on())
++                for (ConvCheckpoint& c : sl.checks) {
++                    if (ckpt_pool.give(std::move(c))) ++d.pooled;
++                    else if (ck_free) ck_defer(c, d);
++                    else ++d.sync_freed;
++                }
++            else if (ck_free)
++                for (ConvCheckpoint& c : sl.checks) ck_defer(c, d);
++            else
++                d.sync_freed += sl.checks.size();
++            if (ck_free) for (ConvCheckpoint& c : sl.chain) ck_defer(c, d);
++            else d.sync_freed += sl.chain.size();
++            sl = std::decay_t<decltype(sl)>{};
++            d.serve_ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
++            if (d.dropped > d.pooled) ck_drop_line("other", site, d);
++        };
++        // (switch on) before a RAM-floor decision that needs `need` bytes beside the floor: when checkpoints wait in the
++        // free queue and the reading says it would not fit, wait for the queue first (dead bytes must not evict a
++        // parked conversation or refuse a park); the gate then reads again.  Nothing queued: returns at once.
++        auto ck_free_settle = [&](uint64_t need, const char* site) {
++            if (!ck_free || ck_free->queued() == 0) return;
++            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
++            const auto mem = strata::core::sample_host_memory();
++            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
++                                                        need, floor)) return;
++            const auto t0 = Clock::now();
++            size_t bytes = 0;
++            const size_t items = ck_free->drain(&bytes);
++            std::fprintf(stderr, "strata serve: checkpoint free drain: site=%s items=%zu mib=%zu ms=%.2f\n", site, items,
++                         bytes >> 20, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
++        };
+         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
+         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
+         // --prefill-pipe: the plan of the prompt segment being read (read_part sets it around its runs), for the
+@@ -13731,6 +13866,7 @@ int main(int argc, char** argv) {
+                 // check reads /proc/meminfo; no waiting is needed.  slots() bounds the loop, and the two
+                 // lines below say what it did either way.  The reading is the guard's (MemAvailable, the cgroup
+                 // limits above the engine, --memory-limit-mib); `mem` keeps the last one for the refusal line.
++                ck_free_settle(additional, "park");   // (STRATA_CHECKS_FREE_DEFER: dead checkpoint bytes first)
+                 size_t evicted = 0;
+                 std::optional<strata::core::HostMemoryReading> mem;
+                 auto admit = [&] {
+@@ -13853,6 +13989,7 @@ int main(int argc, char** argv) {
+                         image.stage_images.push_back(std::move(part));
+                     }
+                 }
++                ck_free_settle(0, "park_after");   // (STRATA_CHECKS_FREE_DEFER)
+                 const auto mem_after = strata::core::sample_host_memory();
+                 if (!strata::core::conversation_memory_admit(
+                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
+@@ -14085,7 +14222,16 @@ int main(int argc, char** argv) {
+             if (as_tail) {   // only one tail checkpoint stays alive: the previous request's goes
+                 const int64_t old_tail = tail_ckpt_len;
+                 auto old = [&](const ConvCheckpoint& k) { return old_tail >= 0 && (int64_t) k.ids.size() == old_tail; };
+-                if (ckpt_pool.on())
++                if (ck_free) {   // STRATA_CHECKS_FREE_DEFER: the pool keeps what it kept; the rest to the worker
++                    const Clock::time_point td = Clock::now();
++                    CkDrop d;
++                    d.main_before = checks.size();
++                    const auto dk = ckpt_pool.erase_if_over(checks, old, [&](ConvCheckpoint& k) { ck_defer(k, d); });
++                    d.dropped = dk.first;
++                    d.pooled = dk.second;
++                    d.serve_ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
++                    if (d.dropped > d.pooled) ck_drop_line("other", "tail", d);
++                } else if (ckpt_pool.on())
+                     ckpt_pool.erase_if(checks, old);
+                 else
+                     checks.erase(std::remove_if(checks.begin(), checks.end(), old), checks.end());
+@@ -14096,6 +14242,8 @@ int main(int argc, char** argv) {
+             checks.push_back(std::move(c));
+             const Clock::time_point te0 = Clock::now();
+             const size_t before_evict = checks.size();
++            CkDrop evict_drop;   // (log only: the 'checkpoint drop' line of these evictions)
++            evict_drop.main_before = checks.size();
+             while ((int) checks.size() > o.prompt_cache) {
+                 std::vector<uint64_t> stamps;
+                 std::vector<char> is_tail;
+@@ -14122,9 +14270,19 @@ int main(int argc, char** argv) {
+                                                                  o.prompt_cache, tail_flags.get(), pin_flags.get())
+                     : strata::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache,
+                                                                    tail_flags.get(), pin_flags.get());
+-                ckpt_pool.give(std::move(checks[victim]));   // (STRATA_CKPT_POOL; else nothing)
++                ++evict_drop.dropped;
++                if (ckpt_pool.give(std::move(checks[victim])))   // (STRATA_CKPT_POOL; else nothing)
++                    ++evict_drop.pooled;
++                else if (ck_free)
++                    ck_defer(checks[victim], evict_drop);   // STRATA_CHECKS_FREE_DEFER: freed on the worker
++                else
++                    ++evict_drop.sync_freed;
+                 checks.erase(checks.begin() + (std::ptrdiff_t) victim);
+             }
++            if (evict_drop.dropped > evict_drop.pooled) {
++                evict_drop.serve_ms = std::chrono::duration<double, std::milli>(Clock::now() - te0).count();
++                ck_drop_line("other", "evict", evict_drop);
++            }
+             if (ckpt_trace && checks.size() < before_evict) {
+                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - te0).count();
+                 req_times.evict_ms += ms;
+@@ -17101,6 +17259,7 @@ int main(int argc, char** argv) {
+             }
+             bool fits = estimate <= conversations.budget();
+             std::optional<strata::core::HostMemoryReading> mem;
++            if (fits) ck_free_settle(estimate, "slot_park_start");   // (STRATA_CHECKS_FREE_DEFER)
+             if (fits && gate_evict_env()) {
+                 // STRATA_GATE_EVICT: evict to fit the RAM floor, as a park's admission gate does (gate_evict_to_fit).
+                 // This runs on the serve thread - the pipelined pump's BDONE, the thread that owns the cache:
+@@ -17267,17 +17426,33 @@ int main(int argc, char** argv) {
+                            c.imgs.empty() && std::equal(c.ids.begin(), c.ids.end(), sp.live.begin());
+                 };
+                 std::vector<ConvCheckpoint> along;
++                const Clock::time_point td = Clock::now();   // (log only: the 'checkpoint drop' line, site=slotpark)
++                CkDrop d;
++                d.main_before = sl.checks.size();
+                 for (ConvCheckpoint& c : sl.checks) {
+                     bool copy = false;
+                     for (const ConvCheckpoint& k : sl.chain) copy = copy || (k.ids == c.ids && k.imgs == c.imgs);
+-                    if (copy || !along_ok(c)) { ckpt_pool.give(std::move(c)); continue; }
++                    if (copy || !along_ok(c)) {
++                        ++d.dropped;
++                        if (ckpt_pool.give(std::move(c))) ++d.pooled;
++                        else if (ck_free) ck_defer(c, d);   // STRATA_CHECKS_FREE_DEFER: freed on the worker
++                        else ++d.sync_freed;
++                        continue;
++                    }
+                     c.slot_turn = true;
+                     along.push_back(std::move(c));
+                 }
+                 for (ConvCheckpoint& c : sl.chain)
+                     if (along_ok(c)) along.push_back(std::move(c));
++                    else {
++                        ++d.dropped;
++                        if (ck_free) ck_defer(c, d);
++                        else ++d.sync_freed;
++                    }
+                 sl.checks.clear();
+                 sl.chain.clear();
++                d.serve_ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
++                if (d.dropped > d.pooled) ck_drop_line("other", "slotpark", d);
+                 strata::core::ConversationCheckpointSplit cs = strata::core::conversation_checkpoints_split(std::move(along), n_st);
+                 strata::core::SavedConversation image = std::move(sp.parts[0]);
+                 image.checkpoints = std::move(cs.stage0);
+@@ -17301,6 +17476,7 @@ int main(int argc, char** argv) {
+                     return true;
+                 }
+                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
++                ck_free_settle(0, "slot_park_put");   // (STRATA_CHECKS_FREE_DEFER)
+                 size_t evicted = 0;
+                 std::optional<strata::core::HostMemoryReading> mem;
+                 auto admit = [&] {
+@@ -17989,6 +18165,7 @@ int main(int argc, char** argv) {
+             }
+             if (!park_capture_on || apark.pending) return;
+             bool fits = estimate <= conversations.budget();
++            if (fits) ck_free_settle(estimate, "slot_chain");   // (STRATA_CHECKS_FREE_DEFER)
+             if (fits) {
+                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                 const auto mem = strata::core::sample_host_memory();
+@@ -18109,6 +18286,7 @@ int main(int argc, char** argv) {
+                 fits = false;
+             }
+             if (fits) fits = estimate <= conversations.budget();
++            if (fits) ck_free_settle(estimate > retained ? estimate - retained : 0, "park_capture");   // (STRATA_CHECKS_FREE_DEFER)
+             if (fits) {
+                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                 const auto mem = strata::core::sample_host_memory();
+@@ -18316,6 +18494,7 @@ int main(int argc, char** argv) {
+                 // the RAM floor beside the capture (its pages are in already): the least recently active parked
+                 // conversations go until it holds, as the park's admission gate evicts for its capture
+                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
++                ck_free_settle(0, "park_capture_take");   // (STRATA_CHECKS_FREE_DEFER)
+                 size_t evicted = 0;
+                 std::optional<strata::core::HostMemoryReading> mem;
+                 auto admit = [&] {
+@@ -19168,6 +19347,7 @@ int main(int argc, char** argv) {
+                             sl.images = live_imgs.size();
+                             sl.kv_layers = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0) + 1;
+                         }
++                        ck_free_settle(UINT64_MAX, "session_save");   // (STRATA_CHECKS_FREE_DEFER: whenever queued)
+                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                         if (o.session_save_reclaim) {
+                             const auto freed = strata::core::session_save_reclaim(
+@@ -19239,6 +19419,7 @@ int main(int argc, char** argv) {
+                         // file size follows from them.  The RAM the parse needs at its peak is asked first.
+                         strata::core::SessionReadLimits limits;
+                         limits.progress = moving;
++                        ck_free_settle(UINT64_MAX, "session_load");   // (STRATA_CHECKS_FREE_DEFER: whenever queued)
+                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                         limits.admit = [floor, &o](uint64_t need, std::string& why) {
+                             const auto mem = strata::core::sample_host_memory();
+@@ -19912,6 +20093,7 @@ int main(int argc, char** argv) {
+                     bool ok = tm.parts == stages.size() + 1;
+                     if (!ok) why = "stage count";
+                     std::vector<strata::core::SessionReadLimits> lim(tm.parts);
++                    if (ok) ck_free_settle(UINT64_MAX, "tier_read");   // (STRATA_CHECKS_FREE_DEFER: whenever queued)
+                     const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                     for (size_t k = 0; k < tm.parts && ok; ++k) {
+                         lim[k].admit = [floor, &o](uint64_t need, std::string& w) {
+@@ -20134,11 +20316,25 @@ int main(int argc, char** argv) {
+                     err.clear();
+                     live.clear();
+                     live_imgs.clear();
+-                    checks.clear();
++                    {   // checks.clear() (STRATA_CHECKS_FREE_DEFER: freed on the worker; the drop line: log only)
++                        const Clock::time_point td = Clock::now();
++                        CkDrop d;
++                        ck_drop_all(checks, d);
++                        d.serve_ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
++                        if (d.dropped > 0) ck_drop_line("other", "giveback_failed", d);
++                    }
+                     resume = 0;
+                     from_live = false;
+                 } else {
+-                    checks.clear();   // the main session's checkpoints were of the conversation it held before
++                    {   // the main session's checkpoints were of the conversation it held before: checks.clear()
++                        // (STRATA_CHECKS_FREE_DEFER: freed on the worker; the drop line: log only - main_before is the
++                        // main set this give-back replaces, the slot's own ones come after)
++                        const Clock::time_point td = Clock::now();
++                        CkDrop d;
++                        ck_drop_all(checks, d);
++                        d.serve_ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
++                        ck_drop_line("giveback", "giveback", d);
++                    }
+                     // a read that gave way, the same request again (into its own slot): on with it - its segments and
+                     // checkpoints as if it had not stopped
+                     // (STRATA_READ_YIELD: also the slot the read waits in, yslot=; its checkpoints move: move_cks)
+@@ -20326,7 +20522,7 @@ int main(int argc, char** argv) {
+                 }
+                 // the donor's checkpoints on this prompt's path, copied: the donor keeps its own (the one at
+                 // parked.tokens is mounted below, as for any checkpoint resume)
+-                checks.clear();
++                ck_drop_other(checks, "borrow_prefix");   // checks.clear() (STRATA_CHECKS_FREE_DEFER: on the worker)
+                 for (const ConvCheckpoint& c : donor->checkpoints)
+                     if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
+                 for (const ConvCheckpoint& c : checks)
+@@ -20398,6 +20594,7 @@ int main(int argc, char** argv) {
+                     // as retain() replaces it on the take path
+                     live = incoming->live.ids;
+                     live_imgs = incoming->live.imgs;
++                    ck_drop_other(checks, "borrow");   // what the assignment frees (STRATA_CHECKS_FREE_DEFER: on the worker)
+                     checks = std::move(lent_checks);
+                     cvec_cached = incoming->cvec;
+                     resume = parked.tokens;
+@@ -20418,6 +20615,7 @@ int main(int argc, char** argv) {
+                 } else {
+                     live = std::move(incoming->live.ids);
+                     live_imgs = std::move(incoming->live.imgs);
++                    ck_drop_other(checks, "restore");   // what the assignment / merge frees (STRATA_CHECKS_FREE_DEFER)
+                     if (stages.empty()) {
+                         checks = std::move(incoming->checkpoints);
+                     } else {   // give each checkpoint back its stage parts (moved, not copied); none if they do not line up
+@@ -20449,7 +20647,7 @@ int main(int argc, char** argv) {
+             }
+             if (want_cvec != cvec_cached) {
+                 live_ok = false;
+-                checks.clear();
++                ck_drop_other(checks, "cvec");   // checks.clear() (STRATA_CHECKS_FREE_DEFER: on the worker)
+                 cvec_cached = want_cvec;
+             }
+             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+@@ -20458,10 +20656,29 @@ int main(int argc, char** argv) {
+             auto off_path = [&](const ConvCheckpoint& c) {
+                 return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
+             };
+-            if (ckpt_pool.on())   // STRATA_CKPT_POOL: their storage is the next checkpoint's
+-                ckpt_pool.erase_if(checks, off_path);
+-            else
+-                checks.erase(std::remove_if(checks.begin(), checks.end(), off_path), checks.end());
++            // (log only: the 'checkpoint drop' line - where=cold for a read from 0, printed after session_zero below;
++            // else where=other site=offpath when any went)
++            CkDrop off_drop;
++            off_drop.main_before = checks.size();
++            const Clock::time_point od0 = Clock::now();
++            if (ck_free) {   // STRATA_CHECKS_FREE_DEFER: the pool keeps exactly what it kept; the rest to the worker
++                const auto dk = ckpt_pool.erase_if_over(checks, off_path,
++                                                        [&](ConvCheckpoint& k) { ck_defer(k, off_drop); });
++                off_drop.dropped = dk.first;
++                off_drop.pooled = dk.second;
++            } else {
++                const size_t held0 = ckpt_pool.on() ? ckpt_pool.held() : 0;   // (log only)
++                if (ckpt_pool.on())   // STRATA_CKPT_POOL: their storage is the next checkpoint's
++                    ckpt_pool.erase_if(checks, off_path);
++                else
++                    checks.erase(std::remove_if(checks.begin(), checks.end(), off_path), checks.end());
++                off_drop.dropped = off_drop.main_before - checks.size();
++                const size_t held1 = ckpt_pool.on() ? ckpt_pool.held() : 0;
++                off_drop.pooled = std::min(off_drop.dropped, held1 > held0 ? held1 - held0 : 0);
++                off_drop.sync_freed = off_drop.dropped - off_drop.pooled;
++            }
++            off_drop.serve_ms = std::chrono::duration<double, std::milli>(Clock::now() - od0).count();
++            if (resume != 0 && off_drop.dropped > 0) ck_drop_line("other", "offpath", off_drop);
+             live_ok = false;   // until this request has finished, the session is in between
+             // the elastic K/V: the outgoing session is parked and this request rewrites every cell from `resume` on,
+             // so cells past this prompt's are no longer anyone's - far more than it needs go back to the cache
+@@ -20477,6 +20694,7 @@ int main(int argc, char** argv) {
+             }
+             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
+             if (resume == 0) {
++                const Clock::time_point z0 = Clock::now();   // (log only: zero_ms)
+                 strata::core::session_zero(ss, g, nullptr, main_cs);
+                 cudaStreamSynchronize(main_stream);
+                 for (auto& st : stages) {
+@@ -20484,7 +20702,15 @@ int main(int argc, char** argv) {
+                     strata::core::session_zero(st->ss, g, nullptr, (void*) st->stream);
+                     cudaStreamSynchronize(st->stream);
+                 }
+-                checks.clear();
++                const Clock::time_point z1 = Clock::now();
++                off_drop.zero_ms = std::chrono::duration<double, std::milli>(z1 - z0).count();
++                CkDrop rest;   // checks.clear() (what off_path left: none with ids; STRATA_CHECKS_FREE_DEFER: on the worker)
++                ck_drop_all(checks, rest);
++                off_drop.dropped += rest.dropped;
++                off_drop.deferred += rest.deferred;
++                off_drop.sync_freed += rest.sync_freed;
++                off_drop.serve_ms += std::chrono::duration<double, std::milli>(Clock::now() - z1).count();
++                ck_drop_line("cold", "offpath", off_drop);
+             } else if (!from_live) {
+                 ConvCheckpoint* c = nullptr;
+                 for (ConvCheckpoint& k : checks) if ((int64_t) k.ids.size() == resume) c = &k;
+@@ -21152,9 +21378,7 @@ int main(int argc, char** argv) {
+                     return false;
+                 }
+                 BSlot& sl = bs[(size_t) ys];
+-                if (ckpt_pool.on())
+-                    for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+-                sl = BSlot{};
++                ck_slot_reset(sl, "yield");   // (STRATA_CKPT_POOL gives first; STRATA_CHECKS_FREE_DEFER the rest)
+                 sl.ids = std::move(pre);
+                 sl.cached = true;
+                 sl.partial = true;
+@@ -24444,9 +24668,7 @@ int main(int argc, char** argv) {
+                         return 1;
+                     }
+                     BSlot& sl = bs[(size_t) admit_slot];
+-                    if (ckpt_pool.on())
+-                        for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+-                    sl = BSlot{};
++                    ck_slot_reset(sl, "admit");   // (STRATA_CKPT_POOL gives first; STRATA_CHECKS_FREE_DEFER the rest)
+                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
+                     sl.active = true;
+                     sl.x = x;
+diff --git a/tests/program/free_worker_test.cpp b/tests/program/free_worker_test.cpp
+new file mode 100644
+index 00000000..3a3439fc
+--- /dev/null
++++ b/tests/program/free_worker_test.cpp
+@@ -0,0 +1,242 @@
++// STRATA_CHECKS_FREE_DEFER (perf3 L7): the bounded free worker (include/strata/program/free_worker.hpp) - its caps
++// (count and bytes), the fallback (a refused object is left untouched for the caller's synchronous free), drain
++// (waits for the object being destroyed too), shutdown (what is left is destroyed on the worker, then joined; later
++// pushes refused) and the engine's own checkpoint type with STRATA_CONV_MMAP=1 (munmap on the worker).  Header-only,
++// CPU: no model, no GPU.
++#include "strata/core/conversation_cache.hpp"
++#include "strata/program/free_worker.hpp"
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace fw = strata::program::free_worker;
++
++namespace {
++int failures = 0;
++void check(bool ok, const char* what) {
++    if (!ok) {
++        std::fprintf(stderr, "FAIL: %s\n", what);
++        ++failures;
++    }
++}
++
++// a gate the destructors wait on, and what they saw
++struct Shared {
++    std::mutex mu;
++    std::condition_variable cv;
++    bool open = true;
++    int destroyed = 0;
++    int entered = 0;   // destructors that started (and may wait at the gate)
++    std::vector<std::thread::id> where;
++    void close() { std::lock_guard<std::mutex> lk(mu); open = false; }
++    void release() { { std::lock_guard<std::mutex> lk(mu); open = true; } cv.notify_all(); }
++    bool wait_entered(int n) {
++        std::unique_lock<std::mutex> lk(mu);
++        return cv.wait_for(lk, std::chrono::seconds(10), [&] { return entered >= n; });
++    }
++};
++
++struct Probe {
++    Shared* s = nullptr;
++    int payload = 0;
++    Probe() = default;
++    Probe(Shared* sh, int p) : s(sh), payload(p) {}
++    Probe(Probe&& o) noexcept : s(o.s), payload(o.payload) { o.s = nullptr; o.payload = 0; }
++    Probe& operator=(Probe&& o) noexcept {
++        if (this != &o) { reset(); s = o.s; payload = o.payload; o.s = nullptr; o.payload = 0; }
++        return *this;
++    }
++    ~Probe() { reset(); }
++    void reset() {
++        if (s == nullptr) return;
++        std::unique_lock<std::mutex> lk(s->mu);
++        ++s->entered;
++        s->cv.notify_all();
++        s->cv.wait(lk, [&] { return s->open; });
++        ++s->destroyed;
++        s->where.push_back(std::this_thread::get_id());
++        s = nullptr;
++    }
++};
++
++void test_fits() {
++    fw::Limits lim{3, 100};
++    check(fw::fits(lim, 0, 0, 100), "fits: one object of exactly the byte cap");
++    check(!fw::fits(lim, 0, 0, 101), "fits: an object over the byte cap alone");
++    check(fw::fits(lim, 2, 50, 50), "fits: to the byte cap");
++    check(!fw::fits(lim, 2, 51, 50), "fits: one byte over");
++    check(!fw::fits(lim, 3, 0, 0), "fits: the count cap");
++    check(!fw::fits(lim, 0, (size_t) -1, 1), "fits: no overflow in the byte sum");
++}
++
++void test_basic() {
++    Shared s;
++    std::thread::id worker_id;
++    {
++        fw::BoundedFreeWorker<Probe> w(fw::Limits{8, 1000}, [&] { worker_id = std::this_thread::get_id(); });
++        for (int i = 0; i < 5; ++i) {
++            Probe p(&s, i + 1);
++            check(w.push(std::move(p), 10), "basic: push accepted");
++            check(p.s == nullptr, "basic: an accepted object is moved from");
++        }
++        w.drain();
++        check(w.queued() == 0 && w.queued_bytes() == 0, "basic: empty after drain");
++        check(w.pushed() == 5 && w.freed() == 5 && w.refused() == 0, "basic: counters");
++        {
++            std::lock_guard<std::mutex> lk(s.mu);
++            check(s.destroyed == 5, "basic: all destroyed after drain");
++            bool off = true;
++            for (auto id : s.where) off = off && id != std::this_thread::get_id() && id == worker_id;
++            check(off, "basic: destroyed on the worker thread, not the caller's");
++        }
++        check(w.drain() == 0, "basic: drain of an empty queue returns at once with 0");
++    }
++}
++
++void test_bounded_fallback() {
++    Shared s;
++    fw::BoundedFreeWorker<Probe> w(fw::Limits{3, 1000});
++    s.close();   // the worker blocks in the first destructor
++    check(w.push(Probe(&s, 1), 100), "bounded: first push");
++    check(s.wait_entered(1), "bounded: the worker started destroying the first");
++    // the one being destroyed counts: two more fit, the fourth is refused
++    check(w.push(Probe(&s, 2), 100), "bounded: second push");
++    check(w.push(Probe(&s, 3), 100), "bounded: third push");
++    check(w.queued() == 3 && w.queued_bytes() == 300, "bounded: three counted (one in flight)");
++    Probe p4(&s, 4);
++    check(!w.push(std::move(p4), 100), "bounded: count cap refuses");
++    check(p4.s == &s && p4.payload == 4, "bounded: a refused object is untouched");
++    check(w.refused() == 1, "bounded: refused counted");
++    // the caller's synchronous free, as before (the gate must be open for it: open, then free on this thread)
++    s.release();
++    p4.reset();
++    w.drain();
++    {
++        std::lock_guard<std::mutex> lk(s.mu);
++        check(s.destroyed == 4, "bounded: three on the worker and one synchronously");
++        int here = 0;
++        for (auto id : s.where) here += id == std::this_thread::get_id() ? 1 : 0;
++        check(here == 1, "bounded: exactly the refused one freed on the caller's thread");
++    }
++    // the byte cap
++    fw::BoundedFreeWorker<Probe> wb(fw::Limits{64, 250});
++    Shared s2;
++    s2.close();
++    check(wb.push(Probe(&s2, 1), 200), "bytes: first push");
++    Probe big(&s2, 2);
++    check(!wb.push(std::move(big), 100), "bytes: the byte cap refuses");
++    check(big.s == &s2, "bytes: refused untouched");
++    check(wb.push(Probe(&s2, 3), 50), "bytes: what still fits is taken");
++    Probe huge(&s2, 9);
++    check(!wb.push(std::move(huge), 1000), "bytes: an object over the cap alone is refused");
++    s2.release();
++    big.reset();
++    huge.reset();
++    wb.drain();
++    check(wb.freed() == 2 && wb.refused() == 2, "bytes: counters");
++}
++
++void test_drain_waits_for_in_flight() {
++    Shared s;
++    fw::BoundedFreeWorker<Probe> w(fw::Limits{8, 1000});
++    s.close();
++    check(w.push(Probe(&s, 1), 1), "drain: push");
++    check(s.wait_entered(1), "drain: in flight");
++    std::atomic<bool> drained{false};
++    std::thread t([&] { w.drain(); drained.store(true); });
++    std::this_thread::sleep_for(std::chrono::milliseconds(50));
++    check(!drained.load(), "drain: still waiting while the object is being destroyed");
++    s.release();
++    t.join();
++    check(drained.load(), "drain: returned once it was destroyed");
++    std::lock_guard<std::mutex> lk(s.mu);
++    check(s.destroyed == 1, "drain: destroyed");
++}
++
++void test_shutdown() {
++    Shared s;
++    std::thread::id worker_id;
++    auto w = std::make_unique<fw::BoundedFreeWorker<Probe>>(fw::Limits{16, 1000},
++                                                            [&] { worker_id = std::this_thread::get_id(); });
++    s.close();
++    for (int i = 0; i < 6; ++i) check(w->push(Probe(&s, i + 1), 1), "shutdown: push");
++    check(s.wait_entered(1), "shutdown: the first in flight");
++    std::thread stopper([&] { w->stop(); });
++    std::this_thread::sleep_for(std::chrono::milliseconds(20));
++    s.release();
++    stopper.join();
++    {
++        std::lock_guard<std::mutex> lk(s.mu);
++        check(s.destroyed == 6, "shutdown: everything queued is destroyed before the join returns");
++        bool off = true;
++        for (auto id : s.where) off = off && id == worker_id;
++        check(off, "shutdown: all of it on the worker");
++    }
++    Probe late(&s, 7);
++    check(!w->push(std::move(late), 1), "shutdown: a push after stop is refused");
++    check(late.s == &s, "shutdown: and left untouched");
++    late.reset();
++    w->stop();   // idempotent
++    w.reset();   // destructor after stop: no second join
++}
++
++void test_checkpoints() {
++    using Ck = strata::core::ConversationCheckpoint;
++    check(strata::core::conversation_mmap_enabled(), "ckpt: STRATA_CONV_MMAP=1 in this process (set before any allocation)");
++    fw::BoundedFreeWorker<Ck> w(fw::Limits{4, size_t(64) << 20});
++    std::vector<Ck> v;
++    for (int i = 0; i < 6; ++i) {
++        Ck c;
++        c.ids.assign((size_t) (100 + i), 7);
++        c.gdn.resize(size_t(4) << 20);   // mapped (>= 64 KiB)
++        c.tails.resize(size_t(1) << 20);
++        c.dead.resize(64);               // malloc (small)
++        for (int k = 0; k < 3; ++k) {
++            Ck part;
++            part.ids = c.ids;
++            part.gdn.resize(size_t(4) << 20);
++            c.stage_parts.push_back(std::move(part));
++        }
++        c.gdn[123] = 9;
++        v.push_back(std::move(c));
++    }
++    const size_t one = v[0].bytes();
++    check(one >= (size_t(17) << 20), "ckpt: bytes() counts the stage parts");
++    size_t deferred = 0, kept = 0;
++    for (Ck& c : v) {
++        if (w.push(std::move(c), c.bytes())) ++deferred;
++        else ++kept;
++    }
++    // 64 MiB / ~17 MiB: three fit by bytes (four by count)
++    check(deferred == 3 && kept == 3, "ckpt: the byte cap bounds the hand-over");
++    check(v[0].gdn.empty() && v[0].stage_parts.empty(), "ckpt: a deferred checkpoint is moved out of the vector");
++    check(v[5].gdn.size() == (size_t(4) << 20) && v[5].stage_parts.size() == 3 && v[5].ids.size() == 105 &&
++              v[5].gdn[123] == 9, "ckpt: a refused checkpoint stays whole in the vector (freed synchronously by clear)");
++    v.clear();   // the synchronous free of the refused ones, as before
++    w.drain();
++    check(w.freed() == 3 && w.queued_bytes() == 0, "ckpt: the deferred ones are freed on the worker");
++}
++}  // namespace
++
++int main() {
++    setenv("STRATA_CONV_MMAP", "1", 1);   // before the first ConversationAllocator allocation (read once)
++    test_fits();
++    test_basic();
++    test_bounded_fallback();
++    test_drain_waits_for_in_flight();
++    test_shutdown();
++    test_checkpoints();
++    if (failures) {
++        std::fprintf(stderr, "free_worker_test: %d failure(s)\n", failures);
++        return 1;
++    }
++    std::printf("free_worker_test: ok\n");
++    return 0;
++}
+-- 
+2.43.0
+

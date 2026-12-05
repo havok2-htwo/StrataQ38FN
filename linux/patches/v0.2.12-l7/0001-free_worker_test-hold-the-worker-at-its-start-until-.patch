@@ -1,0 +1,73 @@
+From 35c777053c0c16b1442b0a3a383d6fe5a55f96b6 Mon Sep 17 00:00:00 2001
+From: havok2-htwo <havok2-htwo@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:44:04 +0100
+Subject: [PATCH] free_worker_test: hold the worker at its start until all
+ pushes are done (deterministic cap check, Codex-Astra #23678); the
+ checkpoint/mmap part only where STRATA_CONV_MMAP_SUPPORTED (no setenv/mmap
+ under MSVC); test-only, engine source unchanged
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/program/free_worker_test.cpp | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/tests/program/free_worker_test.cpp b/tests/program/free_worker_test.cpp
+index 3a3439fc..2433592c 100644
+--- a/tests/program/free_worker_test.cpp
++++ b/tests/program/free_worker_test.cpp
+@@ -9,6 +9,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
++#include <future>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <memory>
+@@ -187,10 +188,15 @@ void test_shutdown() {
+     w.reset();   // destructor after stop: no second join
+ }
+ 
++#if STRATA_CONV_MMAP_SUPPORTED
+ void test_checkpoints() {
+     using Ck = strata::core::ConversationCheckpoint;
+     check(strata::core::conversation_mmap_enabled(), "ckpt: STRATA_CONV_MMAP=1 in this process (set before any allocation)");
+-    fw::BoundedFreeWorker<Ck> w(fw::Limits{4, size_t(64) << 20});
++    // the worker is held at its start until all six pushes are done (Codex-Astra #23678): otherwise it may free one in
++    // between and a fourth legitimately fits - the cap check would then fail a correct worker
++    std::promise<void> gate;
++    std::shared_future<void> open = gate.get_future().share();
++    fw::BoundedFreeWorker<Ck> w(fw::Limits{4, size_t(64) << 20}, [open] { open.wait(); });
+     std::vector<Ck> v;
+     for (int i = 0; i < 6; ++i) {
+         Ck c;
+@@ -220,19 +226,25 @@ void test_checkpoints() {
+     check(v[5].gdn.size() == (size_t(4) << 20) && v[5].stage_parts.size() == 3 && v[5].ids.size() == 105 &&
+               v[5].gdn[123] == 9, "ckpt: a refused checkpoint stays whole in the vector (freed synchronously by clear)");
+     v.clear();   // the synchronous free of the refused ones, as before
++    gate.set_value();   // let the worker run
+     w.drain();
+     check(w.freed() == 3 && w.queued_bytes() == 0, "ckpt: the deferred ones are freed on the worker");
+ }
++#endif
+ }  // namespace
+ 
+ int main() {
+-    setenv("STRATA_CONV_MMAP", "1", 1);   // before the first ConversationAllocator allocation (read once)
++#if STRATA_CONV_MMAP_SUPPORTED
++    setenv("STRATA_CONV_MMAP", "1", 1);   // before the first ConversationAllocator allocation (read once; POSIX only)
++#endif
+     test_fits();
+     test_basic();
+     test_bounded_fallback();
+     test_drain_waits_for_in_flight();
+     test_shutdown();
+-    test_checkpoints();
++#if STRATA_CONV_MMAP_SUPPORTED
++    test_checkpoints();   // the engine's checkpoint type with mapped buffers (Linux; MSVC has no setenv / mmap path)
++#endif
+     if (failures) {
+         std::fprintf(stderr, "free_worker_test: %d failure(s)\n", failures);
+         return 1;
+-- 
+2.43.0
+
