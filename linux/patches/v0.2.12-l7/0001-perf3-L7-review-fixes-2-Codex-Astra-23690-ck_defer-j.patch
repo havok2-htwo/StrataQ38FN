@@ -1,0 +1,62 @@
+From b873f022560a97c2ca34824dad1f7ca41edbb368 Mon Sep 17 00:00:00 2001
+From: havok2-htwo <havok2-htwo@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:02:04 +0100
+Subject: [PATCH] perf3 L7 review fixes 2 (Codex-Astra #23690): ck_defer joins
+ the root and every stage part (join(only) matches the exact write target);
+ tier_read: the drain + second reading only with STRATA_CHECKS_FREE_DEFER on
+ and frees queued - with the switch off the first RAM answer stands as before
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/program/generate.cpp | 24 +++++++++++++++++-------
+ 1 file changed, 17 insertions(+), 7 deletions(-)
+
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index 65dc4275..c6b1d037 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -13303,7 +13303,10 @@ int main(int argc, char** argv) {
+         auto ck_defer = [&](ConvCheckpoint& c, CkDrop& d) {
+             // (Gemini-Neon #23688) the same join CheckpointPool::give does before it keeps one: a STRATA_CKPT_ASYNC copy
+             // still landing in these buffers must finish before they leave for the free thread
++            // join(only) matches the pending write target exactly (Codex-Astra #23690): the root and every stage part
+             if (!c.gdn.empty()) strata::core::conversation_checkpoint_join(c.gdn.data());
++            for (const ConvCheckpoint& p : c.stage_parts)
++                if (!p.gdn.empty()) strata::core::conversation_checkpoint_join(p.gdn.data());
+             const size_t bytes = c.bytes();
+             if (ck_free->push(std::move(c), bytes)) ++d.deferred;
+             else ++d.sync_freed;
+@@ -20098,16 +20101,23 @@ int main(int argc, char** argv) {
+                     std::vector<strata::core::SessionReadLimits> lim(tm.parts);
+                     const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                     for (size_t k = 0; k < tm.parts && ok; ++k) {
+-                        lim[k].admit = [floor, &o, &ck_free_settle](uint64_t need, std::string& w) {
++                        lim[k].admit = [floor, &o, &ck_free](uint64_t need, std::string& w) {
+                             auto mem = strata::core::sample_host_memory();
+                             if (strata::core::conversation_memory_admit(
+                                     mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor)) return true;
+-                            // STRATA_CHECKS_FREE_DEFER (Gemini-Neon #23688): only when RAM is short, let the queued frees
+-                            // land first and look again (a no-op when nothing is queued)
+-                            ck_free_settle(need, "tier_read");
+-                            mem = strata::core::sample_host_memory();
+-                            if (strata::core::conversation_memory_admit(
+-                                    mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor)) return true;
++                            // STRATA_CHECKS_FREE_DEFER only (Gemini-Neon #23688, Codex-Astra #23690): a refused read with
++                            // frees still queued waits for them and decides once more on a fresh reading; with the
++                            // switch off (or nothing queued) the first answer stands, as before
++                            if (ck_free && ck_free->queued() > 0) {
++                                const auto t0 = Clock::now();
++                                size_t bytes = 0;
++                                const size_t items = ck_free->drain(&bytes);
++                                std::fprintf(stderr, "strata serve: checkpoint free drain: site=tier_read items=%zu mib=%zu ms=%.2f\n",
++                                             items, bytes >> 20, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
++                                mem = strata::core::sample_host_memory();
++                                if (strata::core::conversation_memory_admit(
++                                        mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor)) return true;
++                            }
+                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB, " + ram_note(mem) + ")";
+                             return false;
+-- 
+2.43.0
+
