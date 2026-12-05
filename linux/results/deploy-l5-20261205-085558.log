@@ -1,0 +1,48 @@
+[08:55:58] deploy-l5 deploy watch=15 min; log /media/raid0/StrataQ38FN/linux/results/deploy-l5-20261205-085558.log
+[08:55:58] guard: no window / bench unit active, strata.service runs from /media/raid0/StrataQ38FN/Strata-143-prod
+[08:55:58] production.json -> T16-212q-v31-prod262r-vision-cpu-l1amq.json; server /media/raid0/StrataQ38FN/Strata-143-prod @ 07322ee1
+[08:55:58] engine strata-212q50-l5-1a654245 sha256 494e2257d0604feb
+[08:55:58] build options: all STRATA_* equal to l1amq's (40 options; ORCA_Q4KS_MMQ STRATA_ORCA_Q4KS_MMQ:BOOL=ON)
+[08:55:58] tier dir /media/raid0/strata-kvspill: 865 GiB free (want >= 550; the tier keeps a 64 GiB reserve)
+[08:55:58] config /media/raid0/StrataQ38FN/linux/configs/T16-212q-v31-prod262r-vision-cpu-l5.json.new written (sha256 bc3d1b6f03193696); diff vs T16-212q-v31-prod262r-vision-cpu-l1amq.json:
+    100a101
+    >   "STRATA_SLOT_GIVEBACK_DIRECT": "1",
+    106c107
+    <  "exe": "/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l1amq-ba7a7d32",
+    ---
+    >  "exe": "/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l5-1a654245",
+    env.STRATA_CONV_TIER_DIR: deploy '/media/raid0/strata-kvspill' | arm '/media/raid0/strata-kvspill-bench/l5/L5'
+    log: deploy '/media/raid0/StrataQ38FN/Strata/strata-unsloth-ud-iq4_xs.log' | arm '/media/raid0/StrataQ38FN/linux/results/l5-window-20261205-053000/L5/engine.log'
+    port: deploy 8080 | arm 8091
+==> config vs /media/raid0/StrataQ38FN/linux/results/l5-window-20261205-053000/L5/config.json: differs in env.STRATA_CONV_TIER_DIR, log, port PASS
+[08:55:58] engine log /media/raid0/StrataQ38FN/Strata/strata-unsloth-ud-iq4_xs.log (1174589483 bytes); model qwen3.8-flash-next-unsloth-ud-iq4_xs
+[08:55:58] stop strata.service
+[08:56:22] production.json -> T16-212q-v31-prod262r-vision-cpu-l5.json
+[08:56:22] start strata.service
+[08:57:57] loaded after 95 s
+==> gate (boot): split 12,25,37 (want 12,25,37); no-loan GiB free CUDA0 5.12 CUDA1 2.83 CUDA2 3.04 CUDA3 4.40; borrow lines 0; experts resident 100 % / hit path 24576; lanes [4, '0,3,6,9']; MiB free loaded 3757/1407/1625/2637 (floor 1100); lowest capture 1349 MiB (112 lines, floor 900); engine starts 1; drop_park not logged (protocol INFO only): skipped PASS
+[08:57:58] MMQ in place: 48 of 48 layers
+[08:57:58] new run: [strata] 2026-12-05 08:56:25 engine started: /media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l5-1a654245 --serve --pack /media/raid0/St
+[08:57:58] L5 on: STRATA_SLOT_GIVEBACK_DIRECT=1 (verify=0, slot copy direct=1)
+a) ok  {"ttft": 0.15, "events": 1, "content": "OK", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 19, "completion_tokens": 2, "total_tokens": 21, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+b) ok  {"ttft": 0.44, "events": 1, "content": "{\"ok\":true}", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 97, "completion_tokens": 6, "total_tokens": 103, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+c) ok  {"ttft": 0.26, "events": 28, "content": "", "calls": [{"id": "call_b7ba7350eb74482eb3368e8e", "name": "get_time", "args": "{}"}], "finish": "tool_calls", "usage": {"prompt_tokens": 287, "completion_tokens": 39, "total_tokens": 326, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 101}
+d) ok  {"ttft": 0.23, "events": 55, "content": "Es ist **08:01 Uhr**.", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 329, "completion_tokens": 56, "total_tokens": 385, "prompt_tokens_details": {"cached_tokens": 282}}, "reasoning_chars": 182}
+e) ok  {"ttft": 0.14, "events": 127, "content": "17", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 73, "completion_tokens": 128, "total_tokens": 201, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 294}
+f) ok  {"ttft": 0.24, "events": 1, "content": "Rot", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 42, "completion_tokens": 2, "total_tokens": 44, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+==> smoke deploy-l5-20261205-085558: a=ok b=ok c=ok d=ok e=ok f=ok PASS
+[08:58:07] speed gate: SPEED 6594 tok/s median of 3 (14169 tok in 2.12 s; 14268 tok in 2.19 s; 14198 tok in 2.15 s) (want >= 4500; l1amq deploy 2026-12-05 01:02: 6573 tok/s at ~14k tokens; a 15/48 build ~2500)
+    proof:   [gb 9K] warm: 9646 tokens in 1.5 s 
+    proof:   [gb 9K rep 0 prime] setup ok (T1 64/64 tok, B 128/128 tok, slots T1 0 B 3); chain ok (9672 tok 139.1 ms path direct-ckpt copy 18.9); turn ok (9710 tok 122.4 ms path direct-ckpt copy 18.9)
+    proof:   [gb 9K rep 1] setup ok (T1 64/64 tok, B 128/128 tok, slots T1 0 B 3); chain no 'chain' give-back line (lines: full); turn no 'turn' give-back line (lines: chain, full)
+    proof: ==> gb 9K chain: 0 of 1 with the line, paths -, tokens p50 -, total ms p50/p95 -/-, copy_ms p50/p95 -/-, T2 ttft p50 - s
+    proof: ==> gb 9K turn: 0 of 1 with the line, paths -, tokens p50 -, total ms p50/p95 -/-, copy_ms p50/p95 -/-, T2 ttft p50 - s
+    proof: ==> gb 9K setup: 1 of 1 valid; full: 0 of 0, total ms p50 -, copy_ms p50 -
+    proof: ==> gb: done: give-back lines by class/path over the run {"chain/direct-ckpt": 2, "full/direct": 4, "turn/direct-ckpt": 1}; verify ok 0 ERR 0 INFO
+[08:58:35] path proof: PASS - 3 path=direct-ckpt give-back(s), host-ckpt 0, errors 0
+[08:58:35] watch: 15 min of serving from now (MainPID 2775334, NRestarts 0)
+==> gate (final): split 12,25,37 (want 12,25,37); no-loan GiB free CUDA0 5.12 CUDA1 2.83 CUDA2 3.04 CUDA3 4.40; borrow lines 0; experts resident 100 % / hit path 24576; lanes [4, '0,3,6,9']; MiB free loaded 3757/1407/1625/2637 (floor 1100); lowest capture 1349 MiB (120 lines, floor 900); engine starts 1; drop_park not logged (protocol INFO only): skipped PASS
+[09:13:37] INFO: give-back paths so far: direct-ckpt 3, host-ckpt 0 (incl. after-verify-err), direct 8, host 0; giveback/CUDA/slot-restore error lines 0
+[09:13:37] pre-PASS: same instance (MainPID 2775334, NRestarts 0, 1 engine start), /health loaded
+[09:13:37] l5 live: PASS - production.json -> T16-212q-v31-prod262r-vision-cpu-l5.json
+rollback command: /media/raid0/StrataQ38FN/linux/perf3/deploy-l5.sh --rollback --detach
