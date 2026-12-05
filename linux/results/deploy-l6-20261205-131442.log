@@ -1,0 +1,52 @@
+[13:14:43] deploy-l6 deploy watch=15 min; log /media/raid0/StrataQ38FN/linux/results/deploy-l6-20261205-131442.log
+[13:14:43] guard: no window / bench unit active, strata.service runs from /media/raid0/StrataQ38FN/Strata-143-prod
+[13:14:43] production.json -> T16-212q-v31-prod262r-vision-cpu-l5.json; server /media/raid0/StrataQ38FN/Strata-143-prod @ 07322ee1
+[13:14:43] engine strata-212q50-l6-75c2f059 sha256 c80bb7946976f072
+[13:14:43] build options: all equal to l5's (40 options; ORCA_Q4KS_MMQ STRATA_ORCA_Q4KS_MMQ:BOOL=ON)
+[13:14:43] tier dir /media/raid0/strata-kvspill: 863 GiB free (want >= 550; the tier keeps a 64 GiB reserve)
+[13:14:43] config /media/raid0/StrataQ38FN/linux/configs/T16-212q-v31-prod262r-vision-cpu-l6.json.new written (sha256 bf478715df0d6d85); diff vs T16-212q-v31-prod262r-vision-cpu-l5.json:
+    70a71
+    >   "STRATA_GIVEBACK_MOVE": "1",
+    107c108
+    <  "exe": "/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l5-1a654245",
+    ---
+    >  "exe": "/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l6-75c2f059",
+[13:14:43] reference: /media/raid0/StrataQ38FN/linux/results/l6s-window-20261205-124939/L6/config.json
+    env.STRATA_CONV_TIER_DIR: deploy '/media/raid0/strata-kvspill' | arm '/media/raid0/strata-kvspill-bench/l6s/L6'
+    log: deploy '/media/raid0/StrataQ38FN/Strata/strata-unsloth-ud-iq4_xs.log' | arm '/media/raid0/StrataQ38FN/linux/results/l6s-window-20261205-124939/L6/engine.log'
+    port: deploy 8080 | arm 8091
+==> config vs /media/raid0/StrataQ38FN/linux/results/l6s-window-20261205-124939/L6/config.json: differs in env.STRATA_CONV_TIER_DIR, log, port PASS
+[13:14:43] engine log /media/raid0/StrataQ38FN/Strata/strata-unsloth-ud-iq4_xs.log (1175448091 bytes); model qwen3.8-flash-next-unsloth-ud-iq4_xs
+[13:14:43] stop strata.service
+[13:15:04] production.json -> T16-212q-v31-prod262r-vision-cpu-l6.json
+[13:15:04] start strata.service
+[13:16:29] loaded after 85 s
+==> gate (boot): split 12,25,37 (want 12,25,37); no-loan GiB free CUDA0 5.14 CUDA1 2.83 CUDA2 3.04 CUDA3 4.40; borrow lines 0; experts resident 100 % / hit path 24576; lanes [4, '0,3,6,9']; MiB free loaded 3776/1407/1625/2637 (floor 1100); lowest capture 1349 MiB (112 lines, floor 900); engine starts 1; drop_park not logged (protocol INFO only): skipped PASS
+[13:16:29] MMQ in place: 48 of 48 layers
+[13:16:29] new run: [strata] 2026-12-05 13:15:06 engine started: /media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l6-75c2f059 --serve --pack /media/raid0/St
+[13:16:29] L6 on: STRATA_GIVEBACK_MOVE=1 (a give-back of all it holds moves its own checkpoints)
+[13:16:29] L5 still on: STRATA_SLOT_GIVEBACK_DIRECT=1 (verify=0, slot copy direct=1)
+a) ok  {"ttft": 0.15, "events": 1, "content": "OK", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 19, "completion_tokens": 2, "total_tokens": 21, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+b) ok  {"ttft": 0.44, "events": 1, "content": "{\"ok\":true}", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 97, "completion_tokens": 6, "total_tokens": 103, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+c) ok  {"ttft": 0.26, "events": 28, "content": "", "calls": [{"id": "call_fbdb39586aee40419b94427b", "name": "get_time", "args": "{}"}], "finish": "tool_calls", "usage": {"prompt_tokens": 287, "completion_tokens": 39, "total_tokens": 326, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 101}
+d) ok  {"ttft": 0.24, "events": 45, "content": "Es ist **08:01 Uhr**.", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 329, "completion_tokens": 46, "total_tokens": 375, "prompt_tokens_details": {"cached_tokens": 282}}, "reasoning_chars": 123}
+e) ok  {"ttft": 0.14, "events": 127, "content": "17", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 73, "completion_tokens": 128, "total_tokens": 201, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 294}
+f) ok  {"ttft": 0.24, "events": 1, "content": "Rot", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 42, "completion_tokens": 2, "total_tokens": 44, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+==> smoke deploy-l6-20261205-131442: a=ok b=ok c=ok d=ok e=ok f=ok PASS
+[13:16:53] speed gate: SPEED 4644 tok/s median of 3 (14232 tok in 2.15 s; 14218 tok in 15.97 s; 14201 tok in 3.06 s) (want >= 4500; L6 window arm 2026-12-05: 7118 tok/s at ~14k tokens; a 15/48 build ~2500)
+    proof:   [gb 9K] warm: 9697 tokens in 2.3 s 
+    proof:   [gb 9K rep 0 prime] setup ok (T1 64/64 tok, B 128/128 tok, slots T1 3 B 6); chain ok (9723 tok 132.6 ms path direct-ckpt copy 19.0); turn no 'turn' give-back line (lines: none)
+    proof:   [gb 9K full 0] no 'full' give-back line after B's end (lines: none)
+    proof:   [gb 9K full 1] no 'full' give-back line after B's end (lines: none)
+    proof: ==> gb 9K chain: 0 of 0 with the line, paths -, tokens p50 -, total ms p50/p95 -/-, copy_ms p50/p95 -/-, T2 ttft p50 - s
+    proof: ==> gb 9K turn: 0 of 0 with the line, paths -, tokens p50 -, total ms p50/p95 -/-, copy_ms p50/p95 -/-, T2 ttft p50 - s
+    proof: ==> gb 9K setup: 0 of 0 valid; full: 0 of 2, total ms p50 -, copy_ms p50 -
+    proof: ==> gb: done: give-back lines by class/path over the run {"chain/direct-ckpt": 2, "full/direct": 1}; verify ok 0 ERR 0 INFO
+[13:17:18] WARN: path proof: valid full controls with own checkpoint moved 0, moved 1 of 1 own-checkpoint give-backs, slot-restore/CUDA errors 0, host-ckpt 0 (bench rc 0; see /media/raid0/StrataQ38FN/linux/results/deploy-l6-20261205-131442.proof.json) - no rollback
+[13:17:18] watch: 15 min of serving from now (MainPID 2972858, NRestarts 0)
+==> gate (final): split 12,25,37 (want 12,25,37); no-loan GiB free CUDA0 5.14 CUDA1 2.83 CUDA2 3.04 CUDA3 4.40; borrow lines 0; experts resident 100 % / hit path 24576; lanes [4, '0,3,6,9']; MiB free loaded 3776/1407/1625/2637 (floor 1100); lowest capture 1349 MiB (120 lines, floor 900); engine starts 1; drop_park not logged (protocol INFO only): skipped PASS
+[13:32:20] INFO: own-checkpoint full give-backs so far: 2, moved 2, copied 0 (a yielded read the slot keeps keeps them: copied is legal)
+[13:32:20] INFO: give-back paths so far: direct-ckpt 4, host-ckpt 0 (incl. after-verify-err), direct 3, host 0; giveback/CUDA/slot-restore error lines 0
+[13:32:20] pre-PASS: same instance (MainPID 2972858, NRestarts 0, 1 engine start), /health loaded
+[13:32:20] l6 live: PASS - production.json -> T16-212q-v31-prod262r-vision-cpu-l6.json
+rollback command: /media/raid0/StrataQ38FN/linux/perf3/deploy-l6.sh --rollback --detach
