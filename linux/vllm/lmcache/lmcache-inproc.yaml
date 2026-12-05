@@ -1,0 +1,11 @@
+# Legacy in-process LMCache config (LMCACHE_CONFIG_FILE=... with kv_connector LMCacheConnectorV1).
+# NOT USABLE in this combo: vLLM 0.35 nightly's in-process adapter fails to import against lmcache 0.5.9
+# (ImportError _lmcache_nvtx_annotate, vllm/.../lmcache_integration/multi_process_adapter.py:11) and
+# LMCacheConnectorV1 is not SupportsHMA, so hybrid Qwen4/qwen4_exp (Mamba-style linear attention) cannot use it.
+# Kept only as the reference shape of a RAM+disk config; the working LMCache arm is MP mode (lmc-server.args).
+chunk_size: 576            # = vLLM attention/mamba block for Qwen4-35B (log: "Setting attention block size to 576")
+local_cpu: true
+max_local_cpu_size: 100    # GiB RAM tier
+local_disk: "file:///media/raid0/lmcache-disk/"
+max_local_disk_size: 200   # GiB disk tier
+save_decode_cache: true
