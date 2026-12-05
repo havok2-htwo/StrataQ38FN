@@ -1,0 +1,194 @@
+From 067269c078a12d0a8fdfe1f43b574f6999538c70 Mon Sep 17 00:00:00 2001
+From: havok2-htwo <havok2-htwo@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:04:58 +0100
+Subject: [PATCH] perf3 L6i: log-only read cuts line and give-back split line
+ (no compute, sync, allocation or ordering change)
+
+- 'strata serve: read cuts: n=N resume=R parts=K [FROM-TO batched|windows KIND ck=ok|skip|fail ms=M ck_ms=C]...'
+  once per prompt read whose first part ends before the last prompt token (KIND reread|root|message|pin|turn|end,
+  '+'-joined where cuts coincide; ' cancelled' when the read stopped after the listed parts); host clocks only,
+  a fixed array, always on (Fable-5.2 #23637, Codex-Astra #23642)
+- 'strata batch: slot S give-back split: tokens=N total_ms=T copy_ms=C lane_ms=L lane_give=G discard_ms=D rest_ms=R'
+  after the unchanged give-back line (its parsers anchor its end): lane_ms/lane_give the STRATA_SPEC_LANES drafter
+  K/V block incl. its existing sync, discard_ms slot_park_discard, rest the remainder (#23628/#23629/#23631/#23632)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/program/generate.cpp | 83 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index ff93d17d..a685001d 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -16151,6 +16151,10 @@ int main(int argc, char** argv) {
+         const char* giveback_path = "host";
+         double giveback_copy_ms = 0;
+         double giveback_verify_ms = -1;
++        // (log only, the give-back split line) the last copy_from_slot's STRATA_SPEC_LANES drafter K/V block: its host
++        // time (its own sync included) and the tokens it gave; 0 / 0 when the block did not run
++        double giveback_lane_ms = 0;
++        int64_t giveback_lane_give = 0;
+         // --vision with --batch: queue the copy of the main region of device k's M-RoPE table (the admitted request's
+         // positions, the decode tail included: the whole region) into slot b's region, on the device's default stream.
+         // The callers synchronise the device after it (each device's last cudaDeviceSynchronize, or sync_all), so it
+@@ -16289,6 +16293,8 @@ int main(int argc, char** argv) {
+         auto copy_from_slot = [&](int b, const ConvCheckpoint* at, std::string& e) -> bool {
+             // the main session's K/V is replaced by the slot's: K/V retained from a restore described the old one
+             conversations.take_reuse();
++            giveback_lane_ms = 0;   // (log only)
++            giveback_lane_give = 0;
+             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
+             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
+             // L5 (Gemini-Neon #23485): the restore derives the pooled row and ple_prev from each part's ids,
+@@ -16424,6 +16430,7 @@ int main(int argc, char** argv) {
+             // one writer of a slot's sessions, sets it for each admission; -1 after a copy or catch-up that failed: then
+             // nothing is given back) (review of M1b: an unknown lane drafter overwrote the solo drafter's cells)
+             if (const int j = lane_of(b); j >= 0 && lane_giveback && lane_dk[j] > 0) {
++                const auto l0 = Clock::now();   // (log only: the give-back split line's lane_ms)
+                 const strata::core::OnDevice on_mtp(mtp.device());
+                 strata::core::MtpDrafter& d = *lane_mtp[(size_t) j];
+                 const int64_t give = std::min<int64_t>(upto, lane_dk[j]);
+@@ -16432,7 +16439,10 @@ int main(int argc, char** argv) {
+                     strata::core::conversation_kv_copy(d.kv_state(), mtp.kv_state(), draft_geometry, give, false, e2) &&
+                     cudaDeviceSynchronize() == cudaSuccess) {
+                     mtp.set_prompt_len(upto);
++                    giveback_lane_ms = std::chrono::duration<double, std::milli>(Clock::now() - l0).count();
++                    giveback_lane_give = give;
+                 } else {
++                    giveback_lane_ms = std::chrono::duration<double, std::milli>(Clock::now() - l0).count();   // (give 0)
+                     (void) cudaGetLastError();
+                     std::fprintf(stderr, "strata batch: STRATA_SPEC_LANES: slot %d's draft K/V did not go to the solo drafter "
+                                          "(%s)\n", b, e2.empty() ? "a device sync failed" : e2.c_str());
+@@ -20244,12 +20254,15 @@ int main(int argc, char** argv) {
+                     resume = slot_tokens;
+                     from_live = true;
+                     const size_t own_n = checks.size();   // (STRATA_GIVEBACK_CHECKS' log: the slot's own ones)
++                    double discard_ms = 0;   // (log only: the give-back split line's discard_ms)
+                     if (slot_park_on && !slot_ck_chain) {
+                         // STRATA_SLOT_PARK: the conversation goes on here, so the slot's image goes, and the chain its
+                         // prompt was read with comes along (the cells below each checkpoint are the ones just copied).
+                         // Not after a chain checkpoint (STRATA_SLOT_CHAIN_REUSE): the slot parks its own when
+                         // it is overwritten
++                        const auto d0 = Clock::now();
+                         slot_park_discard(slot_source);
++                        discard_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+                         for (ConvCheckpoint& c : bs[(size_t) slot_source].chain) {
+                             bool held = false;
+                             for (const ConvCheckpoint& k : checks) held = held || k.ids == c.ids;
+@@ -20276,9 +20289,19 @@ int main(int argc, char** argv) {
+                         if (giveback_verify_ms >= 0 && n > 0 && (size_t) n < sizeof how)
+                             std::snprintf(how + n, sizeof how - (size_t) n, " verify_ms=%.1f", giveback_verify_ms);
+                     }
++                    const double gb_total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                     std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
+-                                 "%.1f ms%s\n", slot_source, (long long) slot_tokens, what,
+-                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), how);
++                                 "%.1f ms%s\n", slot_source, (long long) slot_tokens, what, gb_total_ms, how);
++                    // (log only, always) the line above's total split: copy_ms (copy_from_slot's session copy),
++                    // lane_ms (the STRATA_SPEC_LANES drafter K/V block, its sync included; lane_give its tokens),
++                    // discard_ms (slot_park_discard), rest_ms the remainder (the batch-mtp/df2 drafter copies, a verify,
++                    // the checkpoints' hand-over, the chain).  A line of its own: the give-back line stays as it was
++                    // (its parsers anchor its end); "give-back split" matches no "gave back" count
++                    std::fprintf(stderr, "strata batch: slot %d give-back split: tokens=%lld total_ms=%.1f copy_ms=%.1f "
++                                 "lane_ms=%.1f lane_give=%lld discard_ms=%.1f rest_ms=%.1f\n", slot_source,
++                                 (long long) slot_tokens, gb_total_ms, giveback_copy_ms, giveback_lane_ms,
++                                 (long long) giveback_lane_give, discard_ms,
++                                 gb_total_ms - giveback_copy_ms - giveback_lane_ms - discard_ms);
+                 }
+             }
+             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
+@@ -22573,6 +22596,19 @@ int main(int argc, char** argv) {
+                 if (mt < 2) return -1;
+                 return std::max(a0, n - mt);
+             };
++            // (log only, always: the read cuts line after the loop) each part read: its range, path, the cut(s) that
++            // end it, whether the checkpoint there was kept (ok: saved or already held; fail: checkpoint_at failed and
++            // the request went on without it; skip: no checkpoint at that cut), its read and checkpoint host times.
++            // A fixed array (at most 6 cuts): nothing allocated
++            struct ReadCutLog {
++                int64_t from = 0, to = 0;
++                bool win = false;
++                char kind[40] = "";
++                const char* ck = "skip";
++                double ms = 0, ck_ms = 0;
++            };
++            std::array<ReadCutLog, 8> rc_log{};
++            size_t rc_n = 0;
+             for (const int64_t to : cuts) {
+                 if (to <= at) continue;
+                 err.clear();
+@@ -22595,6 +22631,8 @@ int main(int argc, char** argv) {
+                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
+                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                 if (sp_ok) pp_exact = true;
++                const double rc_read_ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();   // (log only)
++                const int64_t rc_from = at;
+                 if (trace) {
+                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
+                     (win ? req_times.windows_ms : req_times.read_ms) += ms;
+@@ -22635,6 +22673,9 @@ int main(int argc, char** argv) {
+                     break;
+                 }
+                 at = to;
++                const bool rc_ck_cut = to == turn_at || to == root_at || to == message_at || to == pin_at;   // (log only)
++                const char* rc_ck = rc_ck_cut ? "ok" : "skip";
++                const auto rc_ck0 = Clock::now();
+                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
+                     !checkpoint_at(to, nullptr, msg_cut.as_tail && to == message_at && to != turn_at && to != root_at &&
+                                                     to != pin_at)) {   // the tail kind leaves first
+@@ -22644,6 +22685,25 @@ int main(int argc, char** argv) {
+                     }
+                     std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
+                                          "above); the request goes on without it\n", (long long) to);
++                    rc_ck = "fail";   // (log only)
++                }
++                if (rc_n < rc_log.size()) {   // (log only)
++                    ReadCutLog& rl = rc_log[rc_n++];
++                    rl.from = rc_from;
++                    rl.to = to;
++                    rl.win = win;
++                    rl.ck = rc_ck;
++                    rl.ms = rc_read_ms;
++                    rl.ck_ms = std::chrono::duration<double, std::milli>(Clock::now() - rc_ck0).count();
++                    const std::pair<int64_t, const char*> kinds[] = {
++                        {reread_to, "reread"}, {root_at, "root"}, {message_at, "message"},
++                        {pin_at, "pin"}, {turn_at, "turn"}, {n - 1, "end"}};
++                    size_t kl = 0;
++                    for (const auto& kd : kinds)
++                        if (kd.first == to && kl < sizeof rl.kind) {
++                            const int w = std::snprintf(rl.kind + kl, sizeof rl.kind - kl, "%s%s", kl > 0 ? "+" : "", kd.second);
++                            if (w > 0) kl = std::min(sizeof rl.kind - 1, kl + (size_t) w);
++                        }
+                 }
+                 if (to == pin_at && !pin_checkpoint(pin_at))
+                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+@@ -22651,6 +22711,25 @@ int main(int argc, char** argv) {
+                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
+                                  (long long) message_at, (long long) (turn_at - message_at));
+             }
++            // (log only, always) the read cuts line: once per prompt read that stopped at a cut before its last token
++            // 'strata serve: read cuts: n=N resume=R parts=K [FROM-TO batched|windows KIND ck=ok|skip|fail ms=M ck_ms=C]...'
++            // (KIND: reread|root|message|pin|turn|end, '+'-joined where cuts coincide; ' cancelled' at the end: the
++            // read stopped after the listed parts)
++            if (rc_n > 0 && rc_log[0].to < n - 1) {
++                char line[1024];
++                int len = std::snprintf(line, sizeof line, "strata serve: read cuts: n=%lld resume=%lld parts=%zu",
++                                        (long long) n, (long long) resume, rc_n);
++                for (size_t i = 0; i < rc_n && len > 0 && (size_t) len < sizeof line; ++i) {
++                    const ReadCutLog& rl = rc_log[i];
++                    const int w = std::snprintf(line + len, sizeof line - (size_t) len,
++                                                " [%lld-%lld %s %s ck=%s ms=%.1f ck_ms=%.1f]", (long long) rl.from,
++                                                (long long) rl.to, rl.win ? "windows" : "batched", rl.kind, rl.ck, rl.ms,
++                                                rl.ck_ms);
++                    if (w < 0) break;
++                    len += w;
++                }
++                std::fprintf(stderr, "%s%s\n", line, cancelled ? " cancelled" : "");
++            }
+             if (!refill(err)) {
+                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                 return 1;
+-- 
+2.43.0
+
