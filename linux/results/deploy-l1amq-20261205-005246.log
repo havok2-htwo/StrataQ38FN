@@ -1,0 +1,60 @@
+[00:52:46] deploy-l1amq deploy watch=15 min; log /media/raid0/StrataQ38FN/linux/results/deploy-l1amq-20261205-005246.log
+[00:52:46] guard: no window / bench unit active, strata.service runs from /media/raid0/StrataQ38FN/Strata-143-prod
+[00:52:46] production.json -> T16-212q-v31-prod262r-vision-cpu-l1a.json; server /media/raid0/StrataQ38FN/Strata-143-prod @ 07322ee1
+[00:52:46] engine strata-212q50-l1amq-ba7a7d32 sha256 73afec0e6329aa8a
+[00:52:46] build options: all STRATA_* equal to p1pace's (40 options; ORCA_Q4KS_MMQ STRATA_ORCA_Q4KS_MMQ:BOOL=ON)
+[00:52:46] tier dir /media/raid0/strata-kvspill: 865 GiB free (want >= 200; the tier keeps a 64 GiB reserve)
+[00:52:46] config /media/raid0/StrataQ38FN/linux/configs/T16-212q-v31-prod262r-vision-cpu-l1amq.json.new written (sha256 c0815e5d7f9415f5); diff vs T16-212q-v31-prod262r-vision-cpu-perf3.json:
+    84a85
+    >   "STRATA_PARK_CKPT_CANCEL": "1",
+    105c106
+    <  "exe": "/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-p1pace-43299e95",
+    ---
+    >  "exe": "/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l1amq-ba7a7d32",
+    env.STRATA_CONV_TIER_DIR: deploy '/media/raid0/strata-kvspill' | arm '/media/raid0/strata-kvspill-bench/l1a/CANCEL'
+    exe: deploy '/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l1amq-ba7a7d32' | arm '/media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l1a-ba7a7d32'
+    log: deploy '/media/raid0/StrataQ38FN/Strata/strata-unsloth-ud-iq4_xs.log' | arm '/media/raid0/StrataQ38FN/linux/results/l1a-window-20261203-193953/CANCEL/engine.log'
+    port: deploy 8080 | arm 8091
+==> config vs /media/raid0/StrataQ38FN/linux/results/l1a-window-20261203-193953/CANCEL/config.json: differs in env.STRATA_CONV_TIER_DIR, exe, log, port PASS
+[00:52:46] engine log /media/raid0/StrataQ38FN/Strata/strata-unsloth-ud-iq4_xs.log (1173667403 bytes); model qwen3.8-flash-next-unsloth-ud-iq4_xs
+[00:52:46] stop strata.service
+[00:53:05] production.json -> T16-212q-v31-prod262r-vision-cpu-l1amq.json
+[00:53:05] start strata.service
+[00:54:25] loaded after 80 s
+==> gate (boot): split 12,25,37 (want 12,25,37); no-loan GiB free CUDA0 5.13 CUDA1 2.83 CUDA2 3.04 CUDA3 4.40; borrow lines 0; experts resident 100 % / hit path 24576; lanes [4, '0,3,6,9']; MiB free loaded 3762/1407/1625/2637 (floor 1100); lowest capture 1349 MiB (112 lines, floor 900); engine starts 1; drop_park not logged (protocol INFO only): skipped PASS
+[00:54:25] MMQ in place: 48 of 48 layers
+[00:54:25] new run: [strata] 2026-12-05 00:53:06 engine started: /media/raid0/StrataQ38FN/Strata/engine/strata-212q50-l1amq-ba7a7d32 --serve --pack /media/raid0
+a) ok  {"ttft": 0.15, "events": 1, "content": "OK", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 19, "completion_tokens": 2, "total_tokens": 21, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+b) ok  {"ttft": 0.43, "events": 1, "content": "{\"ok\":true}", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 97, "completion_tokens": 6, "total_tokens": 103, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+c) ok  {"ttft": 0.26, "events": 28, "content": "", "calls": [{"id": "call_db43308630484f39be3cae0c", "name": "get_time", "args": "{}"}], "finish": "tool_calls", "usage": {"prompt_tokens": 287, "completion_tokens": 39, "total_tokens": 326, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 101}
+d) ok  {"ttft": 0.24, "events": 45, "content": "Es ist **08:01 Uhr**.", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 329, "completion_tokens": 46, "total_tokens": 375, "prompt_tokens_details": {"cached_tokens": 282}}, "reasoning_chars": 123}
+e) ok  {"ttft": 0.16, "events": 127, "content": "17", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 73, "completion_tokens": 128, "total_tokens": 201, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 294}
+f) ok  {"ttft": 0.21, "events": 1, "content": "Rot", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 42, "completion_tokens": 2, "total_tokens": 44, "prompt_tokens_details": {"cached_tokens": 0}}, "reasoning_chars": 0}
+==> smoke deploy-l1a-20261205-005246: a=ok b=ok c=ok d=ok e=ok f=ok PASS
+Traceback (most recent call last):
+  File "<stdin>", line 10, in <module>
+  File "/usr/lib/python3.12/urllib/request.py", line 215, in urlopen
+    return opener.open(url, data, timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 521, in open
+    response = meth(req, response)
+               ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 630, in http_response
+    response = self.parent.error(
+               ^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 559, in error
+    return self._call_chain(*args)
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 404: Not Found
+[00:54:28] speed gate: cold ~8k-token read median 0 tok/s (want >= 3800; p1pace ~5500 incl. HTTP, broken build ~2100)
+[00:54:28] ROLLING BACK to T16-212q-v31-prod262r-vision-cpu-perf3.json: speed gate FAIL: 0 tok/s cold read
+[00:54:28] stop strata.service
+[00:54:47] production.json -> T16-212q-v31-prod262r-vision-cpu-perf3.json
+[00:54:47] start strata.service
+[00:56:07] loaded after 80 s
+[00:56:07] rollback: production loaded on T16-212q-v31-prod262r-vision-cpu-perf3.json

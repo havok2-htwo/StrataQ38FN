@@ -208,11 +208,11 @@ ROLLING=0; DEPLOYING=0
 rollback() {   # rollback <why>: back to v3.1 / c724ec81 / no perf3.conf; exits 1
     [ "$ROLLING" = 1 ] && return; ROLLING=1; trap - EXIT; set +e   # every step runs, whatever fails
     log "ROLLING BACK to $BASE @ $SRV_OLD: $1"
-    post "deploy-perf3 $TS: FAIL ($1) - rolling back to $BASE, server $SRV_OLD" &
+    post "deploy-perf3 $TS: FAIL ($1) - rolling back to $BASE, server $SRV_OLD" & POSTPID=$!
     switch_to "$SRV_OLD" "$BASE" 0 || log "ROLLBACK SWITCH FAILED - check strata.service / $SRV / production.json now"
     if wait_loaded 900; then log "rollback: production loaded on $BASE"; post "deploy-perf3 $TS: rolled back, production loaded on $BASE @ $SRV_OLD (log $LOGF)"
     else log "ROLLBACK START FAILED - check strata.service now"; post "deploy-perf3 $TS: ROLLBACK START FAILED - strata.service needs a look (log $LOGF)"; fi
-    wait; exit 1; }
+    [ -n "${POSTPID:-}" ] && wait "$POSTPID" 2>/dev/null; exit 1; }   # plain wait also waits for the tee process substitution (hung 2026-12-05)
 
 # ---------------------------------------------------------------- --rollback
 if [ "$MODE" = rollback ]; then

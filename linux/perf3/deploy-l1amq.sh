@@ -28,14 +28,14 @@ R=/media/raid0/StrataQ38FN; L=$R/linux; C=$L/configs; URL=http://127.0.0.1:8090
 BASE=T16-212q-v31-prod262r-vision-cpu-perf3.json; TARGET=T16-212q-v31-prod262r-vision-cpu-l1amq.json; OLD_L1A=T16-212q-v31-prod262r-vision-cpu-l1a.json
 SRV=$R/Strata-143-prod; SRV_HEAD=07322ee1
 EXE_OLD=$R/Strata/engine/strata-212q50-p1pace-43299e95
-EXE=$R/Strata/engine/strata-212q50-l1amq-ba7a7d32; EXE_SHA=${EXE_SHA:?set EXE_SHA}
+EXE=$R/Strata/engine/strata-212q50-l1amq-ba7a7d32; EXE_SHA=${EXE_SHA:-73afec0e}
 BUILD_NEW=$R/Strata-212q50-l1a/build-mmq; BUILD_REF=$R/Strata-212q50-p1pace/build
 SPLIT=12,25,37
 REF_WIN=${REF_WIN:-$L/results/l1a-window-20261203-193953}; REF_ARM=CANCEL
 SMOKE=$L/v31_smoke.py; VPY=$R/Strata/.venv/bin/python
 HUB=http://192.168.20.119:7420/api/threads/12/messages
 HEALTH_S=${HEALTH_S:-360}; MIN_FREE_MIB=${MIN_FREE_MIB:-1100}; CAPTURE_FLOOR_MIB=${CAPTURE_FLOOR_MIB:-900}
-MIN_DISK_GIB=${MIN_DISK_GIB:-200}
+MIN_DISK_GIB=${MIN_DISK_GIB:-550}
 WATCH_MIN=15; MODE=deploy; DRY=0; DETACH=0; FOREGROUND=0; CHILD_ARGS=()
 DEPLOY_UNIT=strata-deploy-l1amq
 while [ $# -gt 0 ]; do
@@ -114,11 +114,11 @@ ROLLING=0; DEPLOYING=0
 rollback() {
     [ "$ROLLING" = 1 ] && return; ROLLING=1; trap - EXIT; set +e
     log "ROLLING BACK to $BASE: $1"
-    post "deploy-l1amq $TS: FAIL ($1) - rolling back to $BASE" &
+    post "deploy-l1amq $TS: FAIL ($1) - rolling back to $BASE" & POSTPID=$!
     switch_to "$BASE" || log "ROLLBACK SWITCH FAILED - check strata.service / production.json now"
     if wait_loaded 900; then log "rollback: production loaded on $BASE"; post "deploy-l1amq $TS: rolled back, production loaded on $BASE (log $LOGF)"
     else log "ROLLBACK START FAILED - check strata.service now"; post "deploy-l1amq $TS: ROLLBACK START FAILED - strata.service needs a look (log $LOGF)"; fi
-    wait; exit 1; }
+    [ -n "${POSTPID:-}" ] && wait "$POSTPID" 2>/dev/null; exit 1; }   # plain wait also waits for the tee process substitution (hung 2026-12-05)
 
 # ---------------------------------------------------------------- --rollback
 if [ "$MODE" = rollback ]; then
@@ -192,7 +192,7 @@ if [ "$DRY" = 1 ]; then
     echo "  self-test: ckpt_cancel=1 capture lines in $REF_ARM engine.log: $(grep -ac 'capture stopped.*ckpt_cancel=1' "$REF_WIN/$REF_ARM/engine.log" || true) (INFO, >0 expected)"
     rm -rf "$G"
     cat <<EOF
-  plan (not run; launch the real run with: EXE_SHA=$EXE_SHA $L/perf3/deploy-l1amq.sh --detach):
+  plan (not run; launch the real run with: $L/perf3/deploy-l1amq.sh --detach):
     1. hub post start; byte offset of $LOG
     2. systemctl --user stop strata.service
     3. ln -sfn $TARGET $C/production.json   (old target $BASE kept)
@@ -222,24 +222,10 @@ case "$ES" in *"$EXE "*) log "new run: ${ES:0:140}" ;; *) rollback "the new run'
 src=0; "$VPY" -I "$SMOKE" --url "$URL" --model "$MODEL" --label "deploy-l1a-$TS" || src=$?
 [ "$src" = 0 ] || rollback "v31_smoke.py FAIL (rc $src)"
 # speed gate (Gemini-Neon #23509): cold ~8k-token reads must run at p1pace speed (>= 5000 tok/s there; the 15/48 binary ~2100)
-SPD=$(python3 -I - "$URL" "$MODEL" <<'PY'
-import json, random, sys, time, urllib.request
-url, model = sys.argv[1], sys.argv[2]
-words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo".split()
-ts = []
-for rep in range(3):
-    rnd = random.Random(time.time_ns())
-    text = f"speed gate {time.time_ns()} " + " ".join(rnd.choice(words) + str(rnd.randint(0, 99)) for _ in range(3000))
-    body = json.dumps({"model": model, "prompt": text, "max_tokens": 1, "temperature": 0}).encode()
-    t0 = time.time()
-    r = json.load(urllib.request.urlopen(urllib.request.Request(url + "/v1/completions", body, {"Content-Type": "application/json"}), timeout=120))
-    dt = time.time() - t0; n = (r.get("usage") or {}).get("prompt_tokens") or 0
-    ts.append(n / dt if dt > 0 else 0)
-ts.sort(); print(f"{ts[1]:.0f}")
-PY
-) || SPD=0
-log "speed gate: cold ~8k-token read median ${SPD} tok/s (want >= ${MIN_READ_TOKS:-3800}; p1pace ~5500 incl. HTTP, broken build ~2100)"
-[ "${SPD:-0}" -ge "${MIN_READ_TOKS:-3800}" ] || rollback "speed gate FAIL: ${SPD} tok/s cold read"
+SG=$(python3 -I "$L/perf3/speed_gate.py" "$URL" "$MODEL" 3 2>&1) || true
+log "speed gate: $SG (want >= ${MIN_READ_TOKS:-4500}; perf3 calibration 2026-12-05 00:58: 6526 tok/s at ~14k tokens; the 15/48 build ~2500)"
+SPD=$(echo "$SG" | sed -n 's/^SPEED \([0-9]*\) .*/\1/p'); SPD=${SPD:-0}
+[ "$SPD" -ge "${MIN_READ_TOKS:-4500}" ] || rollback "speed gate FAIL: $SG"
 
 if [ "$WATCH_MIN" -gt 0 ]; then
     T0=$(date +%s)
