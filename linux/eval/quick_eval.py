@@ -65,6 +65,7 @@ def ask(a, prompt):
         body["chat_template_kwargs"] = {"enable_thinking": False}
     else:
         body["reasoning_effort"] = "none"
+    body.update(json.loads(os.environ.get("BENCH_EXTRA_BODY") or "{}"))
     req = urllib.request.Request(a.url.rstrip("/") + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     for attempt in range(3):

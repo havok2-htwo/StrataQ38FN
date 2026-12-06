@@ -1,0 +1,17 @@
+fc599c2de fused_gr (STRATA_HC_Q8): pin the Q8_0 down kernels' sum of squares so a token's read does not depend on the window width
+108f9056e serve (merge-228-l6b): no MALLOC_ARENA_MAX=2 beside a config that tunes glibc malloc itself; STRATA_ARENA_CAP=0 opt-out
+2d34558b2 serve (merge-228): test_parallel_yield's _drain_control stand-in takes BDROP's yielded= (ported 17ccd163)
+2b8c7d952 serve (merge-228): our load figure moves from GET /v1/load to GET /v1/server_load
+f90745d21 serve (merge-228): test_strata_delta - with include_usage the snapshot is on the separate last usage chunk (14 tests)
+68cab1e2f serve (merge-228): STRATA_DELTA - a chat request may send only its new messages plus {"strata_delta": {"base", "keep"}}
+bb54ce4b6 serve (merge-228): STRATA_YIELD_BY_EST marks restore points with self.gen == born, not `same`
+8898a8018 merge-228-mmq: llama.cpp's MMQ prompt path back as a CUDA build option (production's prompt read on v0.2.28)
+e229927f8 merge-228 dup audit: with our switch set ours runs and upstream's equivalent stays off
+01efa15d8 serve: STRATA_YIELD_BY_EST review fixes - the grid credit only within the engine's checkpoint retention, none without periodic checkpoints, restore points past where the read resumed
+c95ec7fde serve: STRATA_YIELD_BY_EST - a head ending at an earlier request's prompt end gets its credit up to the engine's checkpoint there (the turn boundary, the last message with STRATA_MSG_CKPT_TAIL, the system prompt's root), not a grid less; the grid defaults to the engine's --prompt-cache-every
+0fce5662e serve: STRATA_YIELD_BY_EST review fixes - credit only for the engine process it was estimated for, a grid less where the head does not end at a finished sequence, aborted reads advanced instead of dropped by a partial match, reads registered with their cut head
+88b9943e2 serve: the give-way counts the RAM conversation cache (STRATA_YIELD_BY_EST, opt-in beside STRATA_ADMIT_BY_NEW) - a waiting request's new tokens are the lower of the slot count and the admit estimate, whose credit is cut where it shares more than the cached head of a read that runs, is paused/parked or was aborted (#89)
+db30f9a74 serve: BDROP <slot> <tokens> - a paused read the request leaves behind (cancel, disconnect, own-slot part) is given up in the engine (INFO drop_park=1)
+bece0785a serve: STRATA_READ_RR_Q review fixes - no stall beside STRATA_ADMIT_SHORT_FIRST, own STRATA_READ_RR_MIN_LEFT, turn order kept
+da6fc34cd serve: STRATA_READ_RR_Q - two long prompt reads take turns (opt-in, off by default)
+07fe8ba96 serve: a park slot the engine refused (YIELDNO <slot> later) is skipped for STRATA_YIELD_REFUSED_S (default 600 s); the server logs gave-way and refusals

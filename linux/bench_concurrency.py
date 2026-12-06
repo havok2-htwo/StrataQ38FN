@@ -20,6 +20,7 @@ import concurrent.futures as cf
 import datetime
 import hashlib
 import json
+import os
 import statistics
 import threading
 import time
@@ -80,6 +81,7 @@ def one_request(a, uid, max_tok=None):
     if a.vllm:
         body["chat_template_kwargs"] = {"enable_thinking": False}
         body.pop("reasoning_effort")
+    body.update(json.loads(os.environ.get("BENCH_EXTRA_BODY") or "{}"))   # e.g. {"presence_penalty": 0} (servers with model-card defaults)
     hdr = {"Content-Type": "application/json"}
     if a.key:
         hdr["Authorization"] = "Bearer " + a.key

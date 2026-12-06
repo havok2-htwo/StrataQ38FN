@@ -11,7 +11,7 @@ earlier replies, so the first difference cascades into all following turns of th
 
   python3 bench_multiturn.py --url http://127.0.0.1:8090 --users 8 --turns 5 --label strata-agent
 """
-import argparse, concurrent.futures as cf, datetime, hashlib, json, statistics, threading, time, urllib.request
+import argparse, concurrent.futures as cf, datetime, hashlib, json, os, statistics, threading, time, urllib.request
 
 WORDS = ("system design latency throughput cache memory kernel scheduler packet buffer index query storage replica "
          "shard consensus leader follower snapshot checkpoint journal compaction bloom filter hash tree page block "
@@ -36,6 +36,7 @@ def call(a, messages):
         body["chat_template_kwargs"] = {"enable_thinking": False}
     else:
         body["reasoning_effort"] = "none"
+    body.update(json.loads(os.environ.get("BENCH_EXTRA_BODY") or "{}"))   # e.g. {"presence_penalty": 0} (servers with model-card defaults)
     req = urllib.request.Request(a.url.rstrip("/") + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     t0 = time.perf_counter()
