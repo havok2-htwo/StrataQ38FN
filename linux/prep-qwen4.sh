@@ -12,13 +12,17 @@ set -euo pipefail
 T=/media/raid0/StrataQ38FN/Strata-228/terminal
 PY=/media/raid0/StrataQ38FN/Strata/.venv/bin/python
 G=/media/raid0/Models/Strata-GGUF/Qwen4-35B-A3B-GGUF
-S1=$G/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf; S1_SIZE=24719106144
-S1_SHA=c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8
-S2=$G/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf; S2_SIZE=11520258240
-S2_SHA=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+V=${VARIANT:-UD-Q4_K_XL}; v=$(echo "$V" | tr 'A-Z' 'a-z')
+S1=$G/$V/Qwen4-35B-A3B-$V-00001-of-00002.gguf; S2=$G/$V/Qwen4-35B-A3B-$V-00002-of-00002.gguf
+case $V in
+  UD-Q4_K_XL) S1_SIZE=24719106144; S2_SIZE=11520258240
+     S1_SHA=c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8; S2_SHA=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 ;;
+  UD-Q8_K_XL) S1_SIZE=40530169952; S2_SIZE=21760487616; S1_SHA=-; S2_SHA=- ;;
+  *) echo "unknown VARIANT $V" >&2; exit 2 ;;
+esac
 MTP=$G/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf; MTP_SIZE=2006805984
-PREP=/media/raid0/StrataQ38FN/Strata-data/models/qwen4-35b-a3b/prepared/UD-Q4_K_XL
-PACK=/media/raid0/StrataQ38FN/Strata-data/packs/qwen4-35b-a3b-ud-q4_k_xl
+PREP=/media/raid0/StrataQ38FN/Strata-data/models/qwen4-35b-a3b/prepared/$V
+PACK=/media/raid0/StrataQ38FN/Strata-data/packs/qwen4-35b-a3b-$v
 LOG=/media/raid0/StrataQ38FN/linux/results/prep-qwen4.log
 # a bounded, low-priority CPU job next to production (MemoryMax, never MemoryHigh: oomd note)
 run() { systemd-run --user --scope --quiet -p MemoryMax=${MEMMAX:-24G} -p MemorySwapMax=0 nice -n 19 taskset -c 0-63 "$@"; }
