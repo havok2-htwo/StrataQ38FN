@@ -18,7 +18,7 @@ PY=/media/raid0/StrataQ38FN/Strata/.venv/bin/python
 UPB=/media/raid0/StrataQ38FN/Strata-228/terminal/tools/strata_bench.py
 TPORT=8091; TURL=http://127.0.0.1:$TPORT
 BOOT_CAP=${BOOT_CAP:-1500}
-export BENCH_EXTRA_BODY='{"presence_penalty": 0}'
+export BENCH_EXTRA_BODY="${W228_EXTRA:-{\"presence_penalty\": 0\}}"   # W228_EXTRA overrides (e.g. thinking level for the quality set)
 
 restore() {
     systemctl --user start strata.service
@@ -82,7 +82,7 @@ run_arm() { local lab=$1 cfg=$2 tree=$3 sdir srv t0
     curl -s -m 10 "$TURL/health" > "$OUT/health-$lab.json"
     local B="$PY -I -B $L/bench_concurrency.py --url $TURL --temperature 0"
     if [ "${W228_EVAL:-0}" = 1 ]; then
-        step "$lab-eval" 2400 env -C "$L/eval" "$PY" -I -B "$L/eval/quick_eval.py" --url "$TURL" --label "w228-$lab" --workers 12
+        step "$lab-eval" 2400 env -C "$L/eval" "$PY" -I -B "$L/eval/quick_eval.py" --url "$TURL" --label "w228-$lab${W228_LABEL:-}" --workers 12 --max-tokens "${W228_MAXTOK:-2048}"
         log "arm $lab: eval $(tail -1 "$L/eval/eval_results.jsonl" | cut -c1-200)"; stop_srv; return 0; fi
     step "$lab-warm" 300 $B --label "w228-$lab-warm" --levels 1 --rounds 1 --max-tok 16 --prompt-tok 100 --out "$OUT/warm.jsonl"
     if [ "${W228_STEPS:-}" = det ]; then   # reproducibility probe: levels 8,16 x1, reply texts kept (det.texts.jsonl)
