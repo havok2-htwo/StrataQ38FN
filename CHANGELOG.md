@@ -8,6 +8,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Native Qwen4-35B-A3B v3 install and local API profile with a pinned CUDA engine, Q8_0 lookup table, DFlash2 and MTP. See [the Windows Qwen4 profile](docs/WINDOWS-QWEN4-RTX4090.md).
 - Reproducible context, prefix cache and concurrency benchmarks with Windows memory accounting and GPU telemetry.
+- Optional two-slot Compact v3 launcher with a 262,144-token limit, pinned host KV and an NVMe snapshot cache for parked conversations.
 
 ### Changed (production) - 2026-11-09 20:23
 - **Model: Unsloth Dynamic v3.1 UD-IQ4_XS** on engine `strata-212q50-8b46bbdf` (production's 212q + `STRATA_ORCA_Q4KS_MMQ=ON` + Q5_0 in

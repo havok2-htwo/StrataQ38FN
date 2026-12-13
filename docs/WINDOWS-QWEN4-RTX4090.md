@@ -25,6 +25,23 @@ Reasoning effort defaults to `off`. Use `--effort low`, `--effort high` or an ex
 
 Use one of these commands per local port. `--config-only` writes the resolved run configuration without starting the server. The engine places PLE in RAM when it fits. Its 12 GiB RAM reserve leaves room for Windows and other processes. `--slots 2`, `--slots 4` and `--slots 8` partition session state for overlapping requests. The maximum context includes template and output tokens. Context limits above the largest benchmark case are available for separate testing.
 
+## RAM KV and NVMe conversation cache
+
+For two agents with large, recurring contexts, use the native `strata.exe` launcher. It prepares the dense tensors and MTP sidecar from the installed Compact v3 files and maps experts from the original `.strata` file. Allow at least 8 GiB for these additional files and another 32 GiB of NVMe headroom for cached sessions. Place `--data` on the NVMe drive if the checkout is elsewhere. The same custom `--data` and `--source` paths apply during preparation and startup.
+
+```powershell
+.\Start-Qwen4-RTX4090-Tiered.bat --prepare-only
+.\Start-Qwen4-RTX4090-Tiered.bat
+```
+
+The tiered launcher keeps all 10,240 Compact experts on the measured RTX 4090, uses the mapped expert file for CPU fallback if VRAM is under pressure and locks the Q8_0 PLE table into system RAM. Each slot has a 262,144-token limit with INT8 KV. Attention uses a 32,768-token GPU window and accesses the rest of the live KV in pinned host memory. The launcher reserves separate prompt buffers so prefill can keep its experts on the GPU. This path uses MTP. [Strata Qwen4 main engine](https://github.com/Niko1221/Strata/blob/v0.2.30/docs/QWEN4_35B.md)
+
+Idle conversation snapshots accumulate on demand. The 22 GiB RAM budget is a ceiling for up to 16 snapshots, with a 16 GiB admission floor for available memory and a separate commit check. Use `--park-ram-mib` to tune the ceiling for a different Windows workload. Evicted snapshots can spill to a 32 GiB cache under `conversation-spill/qwen4-compact-v3/` in the data directory and can be restored in the same engine session. Active context is limited by the slot's RAM and VRAM allocation. The Windows pagefile configuration is independent of the NVMe cache. [Strata cache implementation](https://github.com/Niko1221/Strata/blob/v0.2.30/engine/src/program/generate.cpp)
+
+Keep the full, matching message prefix on the next turn to benefit from reuse. An unrelated prompt, or an edit before the matching prefix ends, requires fresh prefill for new tokens. For an SSD spill test, use a separate engine run with `--context 65536 --park-ram-mib 1280`. Send one roughly 36K-token conversation, send unrelated roughly 24K-token prompts until its snapshot spills, then append a turn to the original conversation. The engine log should show `spilled … tokens to the SSD tier` and `read … tokens back from the SSD tier`. Restore the normal cache budget for sustained use.
+
+The two-slot profile processed a fresh 261,933-token input and retrieved a marker from the start. With 96 output tokens, it measured 6,717 prefill tok/s, 201.8 decode tok/s and 39.17 s TTFT. The engine reported 208 MiB of KV reads from RAM during decode and subsequently parked 262,028 tokens in 3.58 GiB of RAM. A short two-client burst measured 166.1 aggregate output tok/s and 0.269 s median TTFT. Replaying a 3,898-token prompt reused 3,893 tokens with 0.030 s TTFT. These are individual runs. The separate 64K spill test restored 36,740 tokens from NVMe in 366 ms. Its continuation read 27 new tokens, returned the correct marker and reached the first token in 0.570 s.
+
 ## Reproduce the benchmarks
 
 Run the API, then execute the benchmark in a second terminal. The engine and benchmark must use the same `--data`, `--source` and port. Use a fresh server for each A/B arm and change one launch flag at a time. Use `--draft mtp --chunk 1024` to reproduce the MTP baseline below.

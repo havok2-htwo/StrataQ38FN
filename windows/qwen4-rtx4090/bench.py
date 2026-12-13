@@ -233,8 +233,11 @@ def main():
     models = helper.http_json(endpoint, "/v1/models", key)["data"]
     if not any(model["id"] in {family.model_key("Compact"), family.model_key("Balanced")} for model in models):
         parser.error("The endpoint is not serving a Qwen4 profile model ID.")
-    cfg = json.loads((args.data / "runs" / str(args.port) / "qwen4.json").read_text(encoding="utf-8"))
-    context = int(health.get("context_size") or health.get("context") or cfg["args"][cfg["args"].index("--max-ctx") + 1])
+    context = health.get("context_size") or health.get("context") or health.get("max_context")
+    if not context:
+        cfg = json.loads((args.data / "runs" / str(args.port) / "qwen4.json").read_text(encoding="utf-8"))
+        context = cfg["args"][cfg["args"].index("--max-ctx") + 1]
+    context = int(context)
     if args.contexts is None:
         args.contexts = [length for length in CONTEXTS if length <= context]
     tokenizer = Tokenizer.from_hf(args.data / "tokenizer-hf/tokenizer.json", pre=family.TOKENIZER_PRE)
