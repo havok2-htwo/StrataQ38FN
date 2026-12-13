@@ -6,7 +6,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added (Windows RTX 4090)
 
-- Native Qwen4-35B-A3B v3 install and local API profile with a pinned CUDA engine, Q8_0 lookup table and MTP sidecar. See [the Windows Qwen4 profile](docs/WINDOWS-QWEN4-RTX4090.md).
+- Native Qwen4-35B-A3B v3 install and local API profile with a pinned CUDA engine, Q8_0 lookup table, DFlash2 and MTP. See [the Windows Qwen4 profile](docs/WINDOWS-QWEN4-RTX4090.md).
 - Reproducible context, prefix cache and concurrency benchmarks with Windows memory accounting and GPU telemetry.
 
 ### Changed (production) - 2026-11-09 20:23

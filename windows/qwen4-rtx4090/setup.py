@@ -40,13 +40,12 @@ def runtime(data, terminal):
     return python
 
 
-def install_engine(data, terminal, python, archive, workers):
+def install_engine(data, terminal, python, archive, workers, env):
     exe = data / ENGINE_PATH
     if archive:
         verify(archive.resolve(), ENGINE)
     if not exe.is_file():
         archive = archive.resolve() if archive else fetch(ENGINE, data / "engine/downloads", workers)
-        env = {**os.environ, "STRATA_HOME": str(data / "home"), "STRATA_COMPONENTS_DIR": str(data / "components")}
         subprocess.run([str(python), str(terminal / "strata.py"), "components", "install-file", str(archive)],
                        env=env, check=True)
     subprocess.run([str(exe), "--version"], check=True)
@@ -90,6 +89,7 @@ def main():
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
     parser.add_argument("--engine-archive", type=Path)
     parser.add_argument("--balanced", action="store_true", help="also fetch Balanced v3 for comparison")
+    parser.add_argument("--skip-dflash2", action="store_true", help="install the MTP drafter alone")
     parser.add_argument("--workers", type=int, default=16)
     args = parser.parse_args()
     if not 1 <= args.workers <= 32:
@@ -97,8 +97,13 @@ def main():
     data = args.data.resolve()
     terminal = source_terminal(args.source.resolve())
     python = runtime(data, terminal)
-    install_engine(data, terminal, python, args.engine_archive, args.workers)
+    env = {**os.environ, "STRATA_HOME": str(data / "home"), "STRATA_COMPONENTS_DIR": str(data / "components")}
+    install_engine(data, terminal, python, args.engine_archive, args.workers, env)
     install_model(data, terminal, python, args.balanced, args.workers)
+    if not args.skip_dflash2:
+        subprocess.run([str(python), str(terminal / "strata.py"), "drafting", "fetch", "--data-dir", str(data),
+                        "--family", "qwen4-35b-a3b", "--model", "Compact", "--mode", "dflash2", "--if-needed"],
+                       env=env, check=True)
 
 
 if __name__ == "__main__":
