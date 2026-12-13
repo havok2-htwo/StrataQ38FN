@@ -14,6 +14,7 @@ if not exist "%~dp0Start-%MODEL%.bat" (
 
 call :start_once 8888 "SearXNG (Port 8888)" "X:\dev\SearXNG\Start-SearXNG.bat"
 call :start_once 3000 "Open WebUI (Port 3000)" "X:\dev\OpenWebUI\Start-OpenWebUI.bat"
+call :start_once 8082 "Strata Dashboard (Port 8082)" "%~dp0Start-Dashboard.bat"
 
 call :listening %STRATA_PORT%
 if errorlevel 1 (
@@ -24,6 +25,7 @@ if errorlevel 1 (
 
 echo.
 echo   Open WebUI:  https://192.168.0.200:3000/   (am PC: https://localhost:3000/)
+echo   Dashboard:    http://192.168.0.200:8082/   (am PC: http://localhost:8082/)
 echo   Beenden:     Stop-Alles.bat
 timeout /t 8 >nul
 exit /b
