@@ -1,5 +1,68 @@
+diff --git a/engine/include/strata/core/conversation_tier.hpp b/engine/include/strata/core/conversation_tier.hpp
+index b00928a4a..f2c8f2afc 100644
+--- a/engine/include/strata/core/conversation_tier.hpp
++++ b/engine/include/strata/core/conversation_tier.hpp
+@@ -93,6 +93,8 @@ public:
+         bool live = false;       ///< the conversation's end (else one of its checkpoints)
+         bool draftless = false;  ///< its last stage's image has no draft-layer K/V (conversation_cache.hpp)
+         size_t parts = 0;        ///< images: 1 + the later stages'
++        uint64_t bytes = 0;      ///< ours: the files' bytes (what a read needs in RAM, about); 0: unknown or not on disk
++        bool queued = false;     ///< ours: still queued or being written (load hands it back or waits; no read)
+     };
+     struct LoadInfo {
+         bool from_queue = false; ///< still waiting for the writer: handed back without a read
+@@ -128,6 +130,10 @@ public:
+               LoadInfo* info = nullptr);
+     /// The caller refused an image `load` gave (its validation): the files go and it counts as a miss.
+     void reject(uint64_t key, const std::string& why);
++    /// ours: pins the image on disk `key` names (a reader: the writer's sweep and supersede skip it) while the caller
++    /// makes room in RAM for its read; false: not on disk (gone, queued, cancelled).  release() before load().
++    bool hold(uint64_t key);
++    void release(uint64_t key);
+ 
+     /// #879: every image goes, the ones waiting for the writer and the files.
+     void clear();
+diff --git a/engine/src/core/conversation_tier.cpp b/engine/src/core/conversation_tier.cpp
+index 074b3009b..d08e36d38 100644
+--- a/engine/src/core/conversation_tier.cpp
++++ b/engine/src/core/conversation_tier.cpp
+@@ -702,7 +702,9 @@ ConversationTier::Match ConversationTier::best(const std::vector<Token>& prompt,
+         const Entry& e = *entries_[i];
+         if (e.cvec != cvec || e.cancelled) continue;
+         auto take = [&](int64_t n, bool live) {
+-            if (n > best.tokens) best = {e.key, n, live, e.parts.empty() ? false : e.parts[0].draftless, e.parts.size()};
++            if (n > best.tokens)
++                best = {e.key, n, live, e.parts.empty() ? false : e.parts[0].draftless, e.parts.size(),
++                        e.state == State::disk ? e.bytes : 0, e.state != State::disk};
+         };
+         take(prefix(e.ids.data(), e.ids.size(), e.imgs), true);
+         for (const auto& c : e.checks) take(prefix(c.own.empty() ? e.ids.data() : c.own.data(), c.len, c.imgs), false);
+@@ -853,6 +855,23 @@ void ConversationTier::reject(uint64_t key, const std::string& why) {
+     log_event("miss: refused (" + why + "); the files go");
+ }
+ 
++bool ConversationTier::hold(uint64_t key) {
++    if (!started_) return false;
++    std::lock_guard<std::mutex> lk(mu_);
++    const size_t i = find_locked(key);
++    if (i == SIZE_MAX || entries_[i]->cancelled || entries_[i]->state != State::disk) return false;
++    ++entries_[i]->readers;
++    entries_[i]->used = now();
++    return true;
++}
++
++void ConversationTier::release(uint64_t key) {
++    if (!started_) return;
++    std::lock_guard<std::mutex> lk(mu_);
++    const size_t i = find_locked(key);
++    if (i != SIZE_MAX && entries_[i]->readers > 0) --entries_[i]->readers;
++}
++
+ void ConversationTier::clear() {
+     if (!started_) return;
+     std::vector<std::unique_ptr<SavedConversation>> drop;
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index 1cc244356..54668d138 100644
+index 1cc244356..0f63d2968 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
 @@ -16161,6 +16161,24 @@ int main(int argc, char** argv) {
@@ -63,3 +126,54 @@ index 1cc244356..54668d138 100644
                      ++evicted;
                  if (!admit()) {
                      std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s; evicted %zu, %zu still parked)\n",
+@@ -23893,6 +23911,50 @@ int main(int argc, char** argv) {
+                     if (!ok) why = "stage count";
+                     std::vector<strata::core::SessionReadLimits> lim(tm.parts);
+                     const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
++                    // STRATA_CONV_TIER_RAM_SPILL (ours): the read needs about the file's bytes in RAM over the floor.  When
++                    // that is short, the RAM cache's oldest parked conversations go to the SSD tier first (evict_oldest_ram
++                    // spills them; the tier may still drop one: budget, writer behind, cap), instead of refusing the file
++                    // and reading 100-200K tokens again
++                    // (measured on the 5090: 7 such refusals, 750K tokens, 249 s).  Here on the host thread, before the
++                    // read (the parts' admits run on their own threads); `parked` is looked up again when one went.
++                    if (ok && tier_ram_spill && tm.bytes > 0 && !tm.queued) {
++                        const uint64_t need = strata::core::session_read_peak_bytes(tm.bytes);
++                        auto avail = [] {
++                            const auto mem = strata::core::sample_host_memory();
++                            return mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
++                        };
++                        auto fits = [&] { return strata::core::conversation_memory_admit(avail(), need, floor); };
++                        // the file is pinned meanwhile: the spills' writes would otherwise sweep it (disk cap, LRU) or
++                        // supersede it (a victim that extends it) before the read
++                        if (!fits() && tier->hold(tm.key)) {
++                            struct Release {   // the pin goes on every path, an exception's too
++                                strata::core::ConversationTier* t; uint64_t k;
++                                ~Release() { if (t) t->release(k); }
++                                void now() { if (t) { t->release(k); t = nullptr; } }
++                            } pin{tier.get(), tm.key};
++                            const strata::core::EvictForRam r = strata::core::evict_for_ram(
++                                fits, avail,
++                                [&]() -> size_t {
++                                    const size_t by = conversations.oldest_evictable_bytes();
++                                    return by != 0 && evict_oldest_ram() ? by : 0;
++                                },
++                                conversations.slots(), need > UINT64_MAX - floor ? UINT64_MAX : need + floor,
++                                (uint64_t) conversations.evictable_bytes());
++                            pin.now();
++                            if (r.evicted > 0) {
++#ifdef STRATA_WITH_LOOP
++                                parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);
++#else
++                                parked = conversations.best(ids, req_imgs, want_cvec);
++#endif
++                            }
++                            std::fprintf(stderr, "strata serve: conversation tier: to read %lld tokens back (%llu MiB): moved %zu "
++                                                 "parked conversation%s from RAM to the SSD tier%s\n", (long long) tm.tokens,
++                                         (unsigned long long) (need >> 20), r.evicted, r.evicted == 1 ? "" : "s",
++                                         r.fits ? "" : r.cannot_help ? " (not enough even then: none moved)"
++                                                     : r.no_progress ? " (the RAM did not come back)" : " (still short)");
++                        }
++                    }
+                     for (size_t k = 0; k < tm.parts && ok; ++k) {
+                         lim[k].admit = [floor, &o](uint64_t need, std::string& w) {
+                             const auto mem = strata::core::sample_host_memory();

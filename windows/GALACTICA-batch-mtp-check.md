@@ -96,7 +96,13 @@ Viele `to admit this snapshot`-Zeilen und kaum `spills` bedeuten: Es trifft euch
 Unser Patch: `windows/patches/conv-tier-ram-spill.diff` (gegen den merge-228-Baum). Ein Helfer `evict_oldest_ram()`
 ersetzt an den vier Stellen der RAM-Prüfung `conversations.evict_oldest()`. Er verdrängt mit `spill=true`,
 wartet auf den Schreib-Thread (`tier->drain()`, etwa 1 s für 2,7 GiB auf NVMe) und gibt den Heap frei, damit
-`MemAvailable` danach stimmt. Abschalten mit `STRATA_CONV_TIER_RAM_SPILL=0`. Achtung: Der Fingerprint der SSD-Dateien
+`MemAvailable` danach stimmt. Abschalten mit `STRATA_CONV_TIER_RAM_SPILL=0`.
+
+Dritter Teil desselben Patches: Auch das **Zurückladen** von der SSD scheiterte am RAM („`N tokens not restored (session file:
+not enough RAM to read it …)`“ – bei uns 12-mal in 30 Minuten, rund 750K Tokens / 250 s Neueinlesen). Jetzt schreibt die Engine
+vor dem Laden bei Bedarf die ältesten RAM-Gespräche auf die SSD (mit `evict_for_ram`-Schutz gegen Leerräumen ohne Wirkung), und die
+zu ladende Datei wird dabei per `ConversationTier::hold()/release()` gegen Sweep/Supersede des Schreib-Threads gepinnt. Treffer, die
+noch in der Schreibwarteschlange liegen, lösen kein Verdrängen aus. Prüfen: `grep -c "tokens not restored" <server-log>`. Achtung: Der Fingerprint der SSD-Dateien
 enthält die Binärdatei, deshalb passen nach dem Neubau die alten Dateien nicht mehr, und jeder Agent liest einmal neu ein.
 
 ## Dritte Aufgabe: Windows-Sync freimachen (nur mit Zustimmung des Besitzers)
