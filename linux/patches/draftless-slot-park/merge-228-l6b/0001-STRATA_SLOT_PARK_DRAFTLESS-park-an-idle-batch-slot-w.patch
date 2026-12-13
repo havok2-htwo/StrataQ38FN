@@ -1,0 +1,126 @@
+From 52a1c438de99a65bde7bd1253819e0ca8eef8a0b Mon Sep 17 00:00:00 2001
+From: havok2-htwo <havok2-htwo@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 03:05:18 +0100
+Subject: [PATCH 1/2] STRATA_SLOT_PARK_DRAFTLESS: park an idle batch slot
+ without draft K/V instead of overwriting it
+
+park_slot refused every slot when --mtp ran without --batch-mtp ("no per-slot draft K/V without
+--batch-mtp"), although the conversation cache restores draftless images (STRATA_SLOT_PARK's): the
+next turn of that conversation read its prompt again.  With the switch (off by default) the slot is
+parked as a draftless image; restored, the drafter's K/V stays as it was - drafts may differ, tokens
+never.  The borrow path (one GPU) validates and restores a draftless donor without the draft layer.
+The draftless mark is set before the RAM floor's spill_put, so STRATA_CONV_TIER_DIR keeps it; upstream's
+--conversation-spill-* tier takes no draftless image (a session file keeps no mark and its read asks
+for the draft layer).  Startup line when on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/program/generate.cpp | 38 +++++++++++++++++++++++++++++----
+ 1 file changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 1cc244356..a8f5b9a09 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -755,6 +755,21 @@ bool slot_park_env() {
+     }();
+     return on;
+ }
++// STRATA_SLOT_PARK_DRAFTLESS=1 (off by default): an idle batch slot that holds no draft K/V of its own (--mtp without
++// --batch-mtp, as on a layer split's pipelined groups or a single GPU run without it, or DFlash2 slot drafts) is
++// parked before its overwrite all the same, as an image marked draftless - the image STRATA_SLOT_PARK parks.  Restored,
++// the drafter's K/V below it stays as it was, as after a slot's give-back: drafts may differ, tokens never.  Without
++// the switch such a slot is overwritten unparked ("no per-slot draft K/V without --batch-mtp"), and the next turn of
++// its conversation reads it again from the last copy the cache still holds - for an agent on a busy server, often
++// from token 0.  A parked conversation lent by STRATA_PARK_BORROW is restored without the draft layer when it is
++// draftless (always, switch or not: before it, one GPU parked no draftless image)
++bool slot_park_draftless_env() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_SLOT_PARK_DRAFTLESS");
++        return v && v[0] != '0';
++    }();
++    return on;
++}
+ bool slot_park_verify_env() {
+     static const bool on = [] {
+         const char* v = std::getenv("STRATA_SLOT_PARK_VERIFY");
+@@ -15928,7 +15943,9 @@ int main(int argc, char** argv) {
+         // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, one stage, the cost rule says it pays -
+         // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
+         auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
+-            if (!spill.enabled() || !img.stage_images.empty()) return false;
++            // (STRATA_SLOT_PARK_DRAFTLESS: a draftless image neither - a session file keeps no mark, and its read asks for the
++            // draft layer's K/V, so it could not come back; it is dropped as before the switch)
++            if (!spill.enabled() || !img.stage_images.empty() || img.draftless) return false;
+             const int64_t tokens = (int64_t) img.live.ids.size();
+             const uint64_t bytes = (uint64_t) img.bytes();
+             {
+@@ -16035,11 +16052,16 @@ int main(int argc, char** argv) {
+             const strata::core::QsaState* draft_last;     ///< ... with the last stage's image (a split: the drafter's GPU)
+             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
+             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
++            bool draftless = false;                       ///< STRATA_SLOT_PARK_DRAFTLESS: --mtp, but no draft K/V saved
+         };
+         if (strata::core::conversation_mmap_enabled())
+             std::fprintf(stderr, "strata serve: STRATA_CONV_MMAP: parked K/V segments and checkpoint state of 64 KiB "
+                                  "or more are mapped one by one and unmapped when freed (an eviction returns its RAM "
+                                  "to the kernel at once)\n");
++        if (slot_park_draftless_env() && use_mtp && o.batch > 0)
++            std::fprintf(stderr, "strata serve: STRATA_SLOT_PARK_DRAFTLESS: a batch slot without draft K/V of its own is "
++                                 "parked before its overwrite, marked draftless (restored without the draft layer: drafts "
++                                 "may differ, tokens never)\n");
+         if (gate_evict_env())
+             std::fprintf(stderr, "strata serve: STRATA_GATE_EVICT: a batch slot's capture evicts to fit the RAM floor "
+                                  "(upstream's evict_for_ram rule; the park gates use it always since v0.2.28)\n");
+@@ -16594,6 +16616,8 @@ int main(int argc, char** argv) {
+                         image.stage_images.push_back(std::move(part));
+                     }
+                 }
++                // (before the RAM floor's spill_put below, which writes the image to the SSD tier with its marks)
++                if (src.draftless) image.draftless = true;   // (restored and validated without the draft layer)
+                 auto mem_after = strata::core::sample_host_memory();
+                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
+                 if (!strata::core::conversation_memory_admit(
+@@ -19649,7 +19673,9 @@ int main(int argc, char** argv) {
+                                  "lives in the decode window, not in its sessions; #5401)\n", b);
+             return;
+ #endif
+-            if (use_mtp && !batch_mtp) {   // no draft K/V of its own: an image without it would not restore beside the drafter
++            // no draft K/V of its own: an image without it restores beside the drafter only marked draftless
++            // (STRATA_SLOT_PARK_DRAFTLESS); without the switch the slot is overwritten as before
++            if (use_mtp && !batch_mtp && !slot_park_draftless_env()) {
+                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (its %zu tokens "
+                                      "have no per-slot draft K/V without --batch-mtp)\n", b, sl.ids.size());
+                 return;
+@@ -19675,6 +19701,8 @@ int main(int argc, char** argv) {
+                            (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
+                            batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
+                            " from slot " + std::to_string(b)};
++            src.draftless = use_mtp && src.draft0 == nullptr && src.draft_last == nullptr && slot_park_draftless_env();
++            if (src.draftless) src.what += " (draftless)";
+             for (size_t k = 1; k < bslot_ss.size(); ++k) src.stage_sessions.push_back(bslot_ss[k][(size_t) b].get());
+             try {
+                 if (park_source(src, 0)) return;
+@@ -24109,7 +24137,8 @@ int main(int argc, char** argv) {
+             if (borrow) {
+                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);
+                 if (donor == nullptr ||
+-                    !strata::core::conversation_snapshot_validate(*donor, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
++                    !strata::core::conversation_snapshot_validate(*donor, ss, g,
++                                                                  use_mtp && !donor->draftless ? &mtp.kv_state() : nullptr,
+                                                                   err)) {
+                     std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
+                                          "(%s)\n", err.empty() ? "gone" : err.c_str());
+@@ -24531,7 +24560,8 @@ int main(int argc, char** argv) {
+                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
+                 if (donor == nullptr ||
+                     strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
+-                                                                       use_mtp ? &mtp.kv_state() : nullptr, err) !=
++                                                                       use_mtp && !donor->draftless ? &mtp.kv_state() : nullptr,
++                                                                       err) !=
+                         strata::core::ConversationRestore::restored) {
+                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
+                     std::printf("ERR restoring a borrowed conversation prefix: %s\n",
+-- 
+2.43.0
+
