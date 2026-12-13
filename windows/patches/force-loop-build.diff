@@ -1,0 +1,14 @@
+diff --git a/engine/cmake/strata_geometry.cmake b/engine/cmake/strata_geometry.cmake
+index 85388b71b..c6b6add95 100644
+--- a/engine/cmake/strata_geometry.cmake
++++ b/engine/cmake/strata_geometry.cmake
+@@ -36,7 +36,8 @@ endif()
+ # The looped-core adapter (--loop-adapter, the owner's Qwen4-35B-A3B-Loop.safetensors, community #7673) is compiled into the q4_lite shape only:
+ # every other build (Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...) compiles the text it had before the adapter (STRATA_WITH_LOOP undefined).
+ set(STRATA_WITH_LOOP_BUILD OFF)
+-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
++# local (StrataQ38FN): -DSTRATA_FORCE_LOOP=ON compiles it into another shape too (Looped Qwen3.8-Flash-Next, alesha-pro); default unchanged
++if((NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite") OR STRATA_FORCE_LOOP)
+   set(STRATA_WITH_LOOP_BUILD ON)
+   add_compile_definitions(STRATA_WITH_LOOP=1)
+   message(STATUS "strata: looped-core adapter compiled in (STRATA_WITH_LOOP)")
