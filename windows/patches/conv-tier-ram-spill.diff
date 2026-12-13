@@ -1,0 +1,65 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 1cc244356..54668d138 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -16161,6 +16161,24 @@ int main(int argc, char** argv) {
+                 }
+             }
+         }
++        // STRATA_CONV_TIER_RAM_SPILL (ours, default 1 when the tier is on): the physical-RAM gate's evictions go to the SSD
++        // tier too, not only make_room's.  On a box whose RAM, not --conversation-cache-mib, is the limit (Qwen4 262K on
++        // 64 GB: ~2.7 GiB a parked agent, 2-3 GiB free) almost every eviction is the gate's, and those were dropped - the
++        // next request of that agent read its whole prompt again (measured: 150-215K tokens, 50-75 s each).  The gate
++        // needs the memory back before it reads MemAvailable again, so it waits for the writer (drain: ~1 s for 2.7 GiB).
++        const bool tier_ram_spill = [] {
++            const char* v = std::getenv("STRATA_CONV_TIER_RAM_SPILL");
++            return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
++        }();
++        auto evict_oldest_ram = [&]() -> bool {
++            const bool spill = tier && tier_ram_spill;
++            if (!conversations.evict_oldest(spill)) return false;
++            if (spill) {
++                tier->drain();
++                (void) strata::core::release_free_heap();
++            }
++            return true;
++        };
+         // STRATA_PARK_CAPTURE: the capture of the main sessions a request left (park_capture_start, after it), on one
+         // ParkThreads thread per stage device, that the next request's park decision takes (park_capture_take) or stops
+         // (park_capture_drop).  Declared before the threads: the threads stop first (park_stop), then this goes
+@@ -16471,7 +16489,7 @@ int main(int argc, char** argv) {
+                         admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
+                         [&]() -> size_t {
+                             const size_t b = conversations.oldest_evictable_bytes();
+-                            if (b == 0 || !conversations.evict_oldest()) return 0;
++                            if (b == 0 || !evict_oldest_ram()) return 0;
+                             if (spill_writer) {   // (2c: the victim went to the background writer: its memory is back once written)
+                                 spill_writer->wait_idle();
+                                 spill_reclaim();
+@@ -20408,7 +20426,7 @@ int main(int argc, char** argv) {
+                         admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
+                         [&]() -> size_t {
+                             const size_t by = conversations.oldest_evictable_bytes();
+-                            if (by == 0 || !conversations.evict_oldest()) return 0;
++                            if (by == 0 || !evict_oldest_ram()) return 0;
+                             if (spill_writer) {   // (the victim went to the background writer: its memory is back once written)
+                                 spill_writer->wait_idle();
+                                 spill_reclaim();
+@@ -20620,7 +20638,7 @@ int main(int argc, char** argv) {
+                         mem ? std::optional<uint64_t>(mem->available) : std::nullopt, 0, floor);
+                 };
+                 while (!admit() && conversations.size() > 0 && evicted < conversations.slots() &&
+-                       conversations.evict_oldest())
++                       evict_oldest_ram())
+                     ++evicted;
+                 if (!admit()) {
+                     std::fprintf(stderr, "strata serve: conversation cache: skip parking slot %d (RAM floor after capture: "
+@@ -22010,7 +22028,7 @@ int main(int argc, char** argv) {
+                         mem ? std::optional<uint64_t>(mem->available) : std::nullopt, 0, floor);
+                 };
+                 while (!admit() && conversations.size() > 0 && evicted < conversations.slots() &&
+-                       conversations.evict_oldest())
++                       evict_oldest_ram())
+                     ++evicted;
+                 if (!admit()) {
+                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s; evicted %zu, %zu still parked)\n",
