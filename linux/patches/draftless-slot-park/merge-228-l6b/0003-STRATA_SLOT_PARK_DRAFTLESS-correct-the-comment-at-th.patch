@@ -1,0 +1,28 @@
+From 168326bb5753e3db02f6e5bd49135556d315f833 Mon Sep 17 00:00:00 2001
+From: havok2-htwo <havok2-htwo@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:35:57 +0100
+Subject: [PATCH 3/3] STRATA_SLOT_PARK_DRAFTLESS: correct the comment at the
+ RAM floor's spill_put (spill_ready refuses a draftless image)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/program/generate.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index c122784a4..d6e23c61b 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -16629,7 +16629,8 @@ int main(int argc, char** argv) {
+                         image.stage_images.push_back(std::move(part));
+                     }
+                 }
+-                // (before the RAM floor's spill_put below, which writes the image to the SSD tier with its marks)
++                // (before the RAM floor's spill_put below: its spill_ready refuses a draftless image, which a session file
++                // cannot mark, so such an image is dropped there; STRATA_CONV_TIER_DIR gets it through the cache's evictions)
+                 if (src.draftless) image.draftless = true;   // (restored and validated without the draft layer)
+                 auto mem_after = strata::core::sample_host_memory();
+                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
+-- 
+2.43.0
+
