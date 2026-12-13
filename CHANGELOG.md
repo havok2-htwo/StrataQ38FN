@@ -4,6 +4,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added (Windows RTX 4090)
+
+- Native Qwen4-35B-A3B v3 install and local API profile with a pinned CUDA engine, Q8_0 lookup table, DFlash2 and MTP. See [the Windows Qwen4 profile](docs/WINDOWS-QWEN4-RTX4090.md).
+- Reproducible context, prefix cache and concurrency benchmarks with Windows memory accounting and GPU telemetry.
+
 ### Changed (production) - 2026-11-09 20:23
 - **Model: Unsloth Dynamic v3.1 UD-IQ4_XS** on engine `strata-212q50-8b46bbdf` (production's 212q + `STRATA_ORCA_Q4KS_MMQ=ON` + Q5_0 in
   the MMQ pointer table, Strata-212q50 @85277f09), config `T16-212q-v31-prod262r-vision-cpu.json`: layer_split 14,26,37, `parallel` 12

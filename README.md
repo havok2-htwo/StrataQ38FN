@@ -1,5 +1,7 @@
 # StrataQ38FN
 
+For Qwen4-35B-A3B on a Windows RTX 4090, see the [Qwen4 setup and performance profile](docs/WINDOWS-QWEN4-RTX4090.md).
+
 **A performance fork of the [Strata](https://github.com/Niko1221/Strata) inference engine for running
 Qwen3.8-Flash-Next (a 180B-class MoE) on consumer GPUs: one RTX 5090 with system RAM, and 4× RTX 3090 with system
 RAM.**
