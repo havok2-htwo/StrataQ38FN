@@ -14,6 +14,13 @@ the engine log's conversation-cache lines of that request (parked/restored N tok
   image       turn 1 with a generated PNG picture, turn 2 text only, turn 3 text only (MTP after a picture turn, step 6a)
   restart     a chat of --turns turns, the server restarted with --config (Stop-All + _run-strata-236.cmd), then one more turn
               (step 3: the SSD tier / warm start must give the prefix back)
+  tier        step 3, the SSD tier (run with a 1-slot RAM cache and engine env NCX_PARK_SUPERSEDE_TAIL=0, see strata-nemochonk-tier.json):
+              A1, B1, X = A's second turn (A restored from RAM), C1 (X's state parks and pushes A out to the tier: written),
+              D1 (C parks and pushes X's state out: the file of A holds it, nothing written), X again (A read back from the
+              disk: the same checkpoint as from RAM, so the greedy answer must be identical), then with --restart the server
+              restarted (NCX_CONV_TIER_WARM=1) and X a third time (A from the disk after a warm start).  --sizes first value =
+              the size of every chat.  --purge: before each disk read the tier files' cached pages are dropped (one
+              unbuffered read), so the load is timed from the SSD and not from the file cache.
 
 Results are printed and appended to windows/results/nemochonk_conv.jsonl.  The engine log path comes from the run config's "log".
 The API key is X:/dev/StrataQ38FN/api_key.txt.
@@ -41,6 +48,9 @@ SKIP_RE = re.compile(r"conversation cache: (skip parking \(.*\)|allocation faile
 MTP_RE = re.compile(r"MTP_STATS used=(\d+) accepted=(\d+) drafted=(\d+)")
 BOUND_RE = re.compile(r"boundary checkpoints: (.*) \(resume")
 PREFIX_RE = re.compile(r"\[ncx\] prefix: (.*)")
+TIER_RE = re.compile(r"conversation tier: (.*)")
+TIER_LOAD_RE = re.compile(r"conversation tier: loaded (\d+) tokens \((\d+) ckpts, ([\d.]+) MiB[^)]*\) from disk in ([\d.]+) ms")
+TIER_WRITE_RE = re.compile(r"conversation tier: wrote (\d+) tokens \(\d+ checkpoints, ([\d.]+) MiB\) to \S+ in ([\d.]+) ms")
 
 
 # ---------------------------------------------------------------- helpers
@@ -164,8 +174,18 @@ class Client:
             m = PREFIX_RE.search(ln)
             if m:
                 rec["prefix"] = m.group(1)[:300]
+            m = TIER_LOAD_RE.search(ln)
+            if m:
+                cache.append({"event": "tier-load", "tokens": int(m.group(1)), "what": m.group(3) + " MiB", "ms": float(m.group(4))})
+            m = TIER_WRITE_RE.search(ln)
+            if m:
+                cache.append({"event": "tier-write", "tokens": int(m.group(1)), "what": m.group(2) + " MiB", "ms": float(m.group(3))})
+            m = TIER_RE.search(ln)
+            if m:
+                rec.setdefault("tier", []).append(m.group(1)[:200])
         rec["cache"] = cache
         rec["free_ram_mib"], rec["free_commit_mib"] = free_ram_mib()
+        rec["text"] = "".join(text)
         return "".join(text), rec
 
 
@@ -234,6 +254,32 @@ def show(rec):
           + (f"  bounds [{rec['bounds']}]" if rec.get("bounds") else ""), flush=True)
 
 
+def purge_file_cache(folder):
+    """One unbuffered read of every tier file: NTFS drops the file's cached pages, so the engine's next read comes from the SSD
+    (measured on a 1 GB file: 5.0 GB/s from the cache, 2.7 GB/s after this)."""
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.VirtualAlloc.restype = ctypes.c_void_p
+    k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
+    k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+    k32.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    buf = k32.VirtualAlloc(None, 1 << 20, 0x3000, 4)
+    n = 0
+    for p in Path(folder).glob("*.ncxconv"):
+        h = k32.CreateFileW(str(p), 0x80000000, 7, None, 3, 0x20000000, None)   # GENERIC_READ, share all, OPEN_EXISTING, NO_BUFFERING
+        if h is None or h == wintypes.HANDLE(-1).value:
+            continue
+        got = wintypes.DWORD(0)
+        k32.ReadFile(h, buf, 1 << 20, ctypes.byref(got), None)
+        k32.CloseHandle(h)
+        n += 1
+    k32.VirtualFree(buf, 0, 0x8000)
+    return n
+
+
 def restart_server(config):
     """Stop-All, kill leftovers, start the runner with `config` in the background and wait for 'ready:'."""
     subprocess.run(["cmd", "/c", str(ROOT / "Stop-All.bat"), "quiet"], check=False)
@@ -255,7 +301,7 @@ def restart_server(config):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("scenario", choices=["alternate", "siblings", "regenerate", "image", "restart"])
+    ap.add_argument("scenario", choices=["alternate", "siblings", "regenerate", "image", "restart", "tier"])
     ap.add_argument("--config", default=str(DEFAULT_CONFIG), help="run config (its 'log' is the engine log; restart uses it)")
     ap.add_argument("--url", default="http://127.0.0.1:8080")
     ap.add_argument("--label", default="")
@@ -267,6 +313,8 @@ def main():
     ap.add_argument("--sibling-effort", default="high", help="siblings: reasoning_effort of the last sibling C")
     ap.add_argument("--no-tools", action="store_true", help="siblings: no tools JSON")
     ap.add_argument("--no-save", action="store_true")
+    ap.add_argument("--restart", action="store_true", help="tier: restart the server and send X a third time")
+    ap.add_argument("--purge", action="store_true", help="tier: drop the tier files from the file cache before a disk read")
     a = ap.parse_args()
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
     key = (ROOT / "api_key.txt").read_text(encoding="utf-8").strip()
@@ -303,6 +351,35 @@ def main():
         c = Conv("A", sizes[0], image=png_rgb(512, 384, 7))
         for _ in range(max(3, a.turns)):
             c.step(cl, res, label, a.scenario)
+    elif a.scenario == "tier":
+        tier_dir = (cfg.get("env") or {}).get("NCX_CONV_TIER_DIR")
+        ca, cb, cc, cd = (Conv(n, sizes[0]) for n in "ABCD")
+        ca.step(cl, res, label, a.scenario)
+        cb.step(cl, res, label, a.scenario)
+        x_msgs, x_ram = ca.step(cl, res, label + "-ram", a.scenario)  # X: A's second turn, A restored from RAM
+
+        def x_again(tag):
+            if a.purge and tier_dir:
+                print(f"  purged {purge_file_cache(tier_dir)} tier file(s) from the file cache", flush=True)
+            text, rec = cl.chat(x_msgs, effort=ca.effort)
+            rec.update({"label": label + tag, "scenario": a.scenario, "conv": "A", "turn": 2, "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "head": text[:80], "same_as_ram": text == x_ram})
+            res.append(rec)
+            show(rec)
+            print(f"  X {tag}: answer identical to the RAM restore: {text == x_ram}", flush=True)
+            return text
+
+        cc.step(cl, res, label, a.scenario)
+        cd.step(cl, res, label, a.scenario)
+        time.sleep(2.0)                                 # the writer finishes A's file
+        x_again("-disk")
+        if a.restart:
+            restart_server(a.config)
+            cl.log = LogTail(cfg.get("log"))
+            x_again("-disk-warm")
+        for r in res:
+            for t in r.get("tier", []):
+                print(f"    [{r['conv']} t{r['turn']} {r['label']}] tier: {t}")
     elif a.scenario == "restart":
         c = Conv("A", sizes[0])
         for _ in range(max(1, a.turns)):
@@ -312,7 +389,7 @@ def main():
         c.step(cl, res, label + "-after-restart", a.scenario)
     # summary
     print(f"\n{len(res)} requests in {time.time() - t_start:.0f} s")
-    for ev in ("parked", "restored"):
+    for ev in ("parked", "restored", "tier-write", "tier-load"):
         ms = [c["ms"] for r in res for c in r["cache"] if c["event"] == ev]
         if ms:
             print(f"  {ev}: n={len(ms)}  ms min/med/max {min(ms):.1f}/{sorted(ms)[len(ms) // 2]:.1f}/{max(ms):.1f}")
