@@ -82,7 +82,13 @@ greedy-Laeufe (gleicher Prompt): long4k/long32k TTFT 0.06-0.14 s statt 0.94/3.2 
 | GPU-Vision + `--spec 1` (`strata-nemochonk-ultra-gpuvision.json`) | **1.67 s** | 2.0 s | 158.7 / 177.5 / 141.9 / 165.0 (-11 bis -16 %) |
 
 GPU-Vision kostet 3.97 GiB Experten-Pool (21.10 -> 17.13 GiB) und gibt 1.75 GiB RAM frei.
-Entscheidung: final bleibt **CPU** (Text-Decode ist der Hauptvergleich gegen Qwen3.8). Wer viele Bilder schickt,
+**Nachtrag 2026-12-21 13:17:** Weil der Nutzer Vision regelmaessig nutzt, startet `Start-NemoChonk-Ultra.bat` jetzt standardmaessig die
+**GPU-Variante** (`strata-nemochonk-ultra-gpuvision.json`, `--spec 1`). Mit `Start-NemoChonk-Ultra.bat cpu` startet die CPU-Variante.
+Live-Check: 1024x768 TTFT 1.83 s (kalt), Folgeturn 0.03 s (1082/1084 Tokens aus dem Cache), Text greedy ~150 tok/s, Bildinhalt korrekt.
+Pool 17.13 GiB (38 %), GPU nach dem Bild 29.95 von 32.6 GB (nvidia-smi). SSD-Tier-Dateien der CPU-Variante passen nicht
+(andere Engine-Identitaet) und werden nach 168 h bzw. bei Platzmangel geloescht.
+
+Urspruengliche Entscheidung: final bleibt **CPU** (Text-Decode ist der Hauptvergleich gegen Qwen3.8). Wer viele Bilder schickt,
 nimmt die GPU-Variante (Bild 14x schneller, Text ~13 % langsamer).
 
 ## Was geht / was nicht
