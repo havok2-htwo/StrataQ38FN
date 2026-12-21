@@ -6,9 +6,11 @@ Scenarios (each request records cached_tokens = usage.prompt_tokens_details.cach
 the engine log's conversation-cache lines of that request (parked/restored N tokens in X ms, skips), MTP_STATS and the free RAM):
   alternate   conversations A and B (--sizes 6000,32000 tokens) take turns, --turns turns each: A1 B1 A2 B2 ...
               (step 2: every switch parks the outgoing chat and restores the incoming one)
-  siblings    two chats with the same system prompt (--sizes first value = its size), different user messages
-              (step 4: the second reuses the shared header)
-  regenerate  a 2-turn chat, then the identical last request again (a regenerate)
+  siblings    chats with the same system prompt (--sizes first value = its size) + tools JSON, different user messages:
+              A1, B1 (sibling: reuses the shared header), A2 (back to A), C1 (sibling with another reasoning_effort:
+              --sibling-effort, its [MODEL_SETTINGS] block differs) (step 4: boundary checkpoints)
+  regenerate  a 2-turn chat, then the identical last request again (a regenerate), then a sibling of turn 2 (the last
+              user message edited)
   image       turn 1 with a generated PNG picture, turn 2 text only, turn 3 text only (MTP after a picture turn, step 6a)
   restart     a chat of --turns turns, the server restarted with --config (Stop-All + _run-strata-236.cmd), then one more turn
               (step 3: the SSD tier / warm start must give the prefix back)
@@ -37,6 +39,8 @@ DEFAULT_CONFIG = ROOT / "Strata" / "strata-nemochonk-ultra.json"
 CACHE_RE = re.compile(r"conversation cache: (parked|restored) (\d+) tokens \(([^)]*)\) in ([\d.]+) ms")
 SKIP_RE = re.compile(r"conversation cache: (skip parking \(.*\)|allocation failed.*|evicted \d+ parked.*)")
 MTP_RE = re.compile(r"MTP_STATS used=(\d+) accepted=(\d+) drafted=(\d+)")
+BOUND_RE = re.compile(r"boundary checkpoints: (.*) \(resume")
+PREFIX_RE = re.compile(r"\[ncx\] prefix: (.*)")
 
 
 # ---------------------------------------------------------------- helpers
@@ -100,11 +104,14 @@ class Client:
         self.url, self.key, self.log = url, key, log
         self.max_tokens, self.temperature, self.effort = max_tokens, temperature, effort
 
-    def chat(self, messages):
+    def chat(self, messages, tools=None, effort=None):
         body = {"model": "strata", "messages": messages, "max_tokens": self.max_tokens, "stream": True,
                 "stream_options": {"include_usage": True}, "temperature": self.temperature}
-        if self.effort:
-            body["reasoning_effort"] = self.effort
+        effort = self.effort if effort is None else effort
+        if effort:
+            body["reasoning_effort"] = effort
+        if tools:
+            body["tools"] = tools
         req = urllib.request.Request(self.url + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"})
         self.log.new()                                  # skip what came before this request
@@ -151,6 +158,12 @@ class Client:
             m = MTP_RE.search(ln)
             if m:
                 rec["mtp_accepted"], rec["mtp_drafted"] = int(m.group(2)), int(m.group(3))
+            m = BOUND_RE.search(ln)                     # NCX_PREFIX_DEBUG=1 in the engine env
+            if m:
+                rec["bounds"] = m.group(1).strip()
+            m = PREFIX_RE.search(ln)
+            if m:
+                rec["prefix"] = m.group(1)[:300]
         rec["cache"] = cache
         rec["free_ram_mib"], rec["free_commit_mib"] = free_ram_mib()
         return "".join(text), rec
@@ -168,9 +181,24 @@ QUESTIONS = ["Which three nodes appear most often? Answer in two sentences.",
              "What is the most common rack? One line."]
 
 
+TOOLS = [{"type": "function", "function": {"name": n, "description": d, "parameters": {"type": "object", "properties": p, "required": list(p)[:1]}}}
+         for n, d, p in [
+             ("lookup_node", "Look up one node of the cluster by its id and return its rack, shard list, owner team and the last ten changes.",
+              {"node": {"type": "string", "description": "node id, e.g. S12"}, "fields": {"type": "array", "items": {"type": "string"}}}),
+             ("move_shard", "Move a shard to another rack. Refuses when the target rack is over 80% full or the shard is locked by a change.",
+              {"shard": {"type": "string"}, "rack": {"type": "string"}, "dry_run": {"type": "boolean"}}),
+             ("open_change", "Open a change request for the owner team with a title, a risk level and the affected nodes.",
+              {"title": {"type": "string"}, "risk": {"type": "string", "enum": ["low", "medium", "high"]},
+               "nodes": {"type": "array", "items": {"type": "string"}}}),
+             ("queue_stats", "Return queue depth percentiles and retry counts over a time window for a set of nodes.",
+              {"nodes": {"type": "array", "items": {"type": "string"}}, "window_min": {"type": "integer"}}),
+             ("page_owner", "Page the on-call engineer of an owner team with a short message.",
+              {"team": {"type": "string"}, "message": {"type": "string"}, "urgent": {"type": "boolean"}})]]
+
+
 class Conv:
-    def __init__(self, name, size, system=None, image=None):
-        self.name, self.system = name, system
+    def __init__(self, name, size, system=None, image=None, tools=None, effort=None):
+        self.name, self.system, self.tools, self.effort = name, system, tools, effort
         self.first = filler(name, size) + "\n\n" + QUESTIONS[0]
         self.image = image
         self.history = []                               # (next user message, previous assistant answer) pairs
@@ -188,7 +216,7 @@ class Conv:
 
     def step(self, cl, results, label, scenario):
         msgs = self.messages()
-        text, rec = cl.chat(msgs)
+        text, rec = cl.chat(msgs, tools=self.tools, effort=self.effort)
         self.turn += 1
         rec.update({"label": label, "scenario": scenario, "conv": self.name, "turn": self.turn, "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "head": text[:80]})
@@ -202,7 +230,8 @@ def show(rec):
     ev = "; ".join(f"{c['event']} {c.get('tokens', '')} {c.get('ms', '')}ms" if c["event"] != "note" else c["text"][:90] for c in rec["cache"])
     print(f"{rec['conv']:>3} t{rec['turn']}  prompt {rec['prompt_tokens']!s:>6}  cached {rec['cached_tokens']!s:>6}  ttft {rec['ttft_s']:6.2f}s  "
           f"tg {rec['decode_tps']!s:>6} tok/s  mtp {rec.get('mtp_accepted', '-')}/{rec.get('mtp_drafted', '-')}  "
-          f"free {rec['free_ram_mib']} MiB (commit {rec['free_commit_mib']})  [{ev}]", flush=True)
+          f"free {rec['free_ram_mib']} MiB (commit {rec['free_commit_mib']})  [{ev}]"
+          + (f"  bounds [{rec['bounds']}]" if rec.get("bounds") else ""), flush=True)
 
 
 def restart_server(config):
@@ -235,6 +264,8 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=96)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--effort", default="none", help="reasoning_effort ('' = the card's default)")
+    ap.add_argument("--sibling-effort", default="high", help="siblings: reasoning_effort of the last sibling C")
+    ap.add_argument("--no-tools", action="store_true", help="siblings: no tools JSON")
     ap.add_argument("--no-save", action="store_true")
     a = ap.parse_args()
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
@@ -251,8 +282,10 @@ def main():
                 c.step(cl, res, label, a.scenario)
     elif a.scenario == "siblings":
         system = "You are a careful log analyst.\n" + filler("S", sizes[0])
-        for name in ("A", "B"):
-            c = Conv(name, 200, system=system)
+        tools = None if a.no_tools else TOOLS
+        ca, cb = Conv("A", 200, system=system, tools=tools), Conv("B", 200, system=system, tools=tools)
+        cc = Conv("C", 200, system=system, tools=tools, effort=a.sibling_effort)
+        for c in (ca, cb, ca, cc):
             c.step(cl, res, label, a.scenario)
     elif a.scenario == "regenerate":
         c = Conv("A", sizes[0])
@@ -261,6 +294,11 @@ def main():
         c.history.pop()                                 # the same request again
         c.turn -= 1
         c.step(cl, res, label + "-regen", a.scenario)
+        c.history.pop()                                 # turn 2 again with its user message edited (a sibling of the last turn)
+        c.turn -= 1
+        q, ans = c.history[-1]
+        c.history[-1] = (q.replace("briefly", "in one short line"), ans)
+        c.step(cl, res, label + "-edit", a.scenario)
     elif a.scenario == "image":
         c = Conv("A", sizes[0], image=png_rgb(512, 384, 7))
         for _ in range(max(3, a.turns)):
