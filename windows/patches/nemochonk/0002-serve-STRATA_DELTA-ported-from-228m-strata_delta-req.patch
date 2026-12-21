@@ -1,0 +1,634 @@
+From c3027b8070024828be2e467d25e84318711dc3b0 Mon Sep 17 00:00:00 2001
+From: havok2-htwo <65780686+havok2-htwo@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:09:13 +0100
+Subject: [PATCH 2/7] serve: STRATA_DELTA ported from 228m (strata_delta
+ requests joined to a held snapshot, 409 when not held)
+
+DeltaBaseUnknown, DeltaStore, delta_store, with_snapshot, the 409 handler and the _openai wiring (join before
+with_shared, put after _debug_req, strata_snapshot on the reply / the usage chunk, split_usage tail) as in
+Strata-228m terminal/serve/server.py.  /v1/messages stays without it, as in 228m.  Off unless STRATA_DELTA=1.
+
+test_strata_delta.py copied unchanged from 228m (14 tests pass).  test_strata_delta_snapshot.py (new): the held
+snapshot equals the messages the client sent although put() runs after prepare (rich shapes, streamed and not,
+the tool-picture rewrite), and a NemoChonk picture sent in full or joined from a snapshot is written as the same
+bytes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ terminal/serve/server.py                     | 144 ++++++++++++-
+ terminal/serve/test_strata_delta.py          | 214 +++++++++++++++++++
+ terminal/serve/test_strata_delta_snapshot.py | 182 ++++++++++++++++
+ 3 files changed, 538 insertions(+), 2 deletions(-)
+ create mode 100644 terminal/serve/test_strata_delta.py
+ create mode 100644 terminal/serve/test_strata_delta_snapshot.py
+
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 279a6d374..d446d231d 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -590,6 +590,116 @@ class MockEngine:
+             yield t
+ 
+ 
++# STRATA_DELTA: DeltaBaseUnknown, DeltaStore and delta_store ported unchanged from Strata-228m (terminal/serve/server.py
++# :708-813); with_snapshot, the 409 handler and the _openai wiring likewise.  /v1/messages stays without it, as in 228m.
++class DeltaBaseUnknown(RuntimeError):
++    """A "strata_delta" request named a snapshot this server does not hold (a restart, an eviction, keep too large):
++    answered with 409 before anything runs, and the client sends the whole conversation once."""
++
++
++class DeltaStore:
++    """STRATA_DELTA=1: "strata_delta" requests on /v1/chat/completions.  Every chat request's full message list is
++    kept as a snapshot and its id is named in the reply ("strata_snapshot": {"id", "messages"}, on the last chunk and in
++    a reply that is not streamed).  A later request may send {"strata_delta": {"base": id, "keep": k}} with only the
++    messages from index k on: the server uses snapshot[0:k] + messages.  So a client on a slow line does not send a
++    long conversation (and its pictures, as data: URLs) again for every call.  The client checks that its first k
++    messages are the ones it sent with that snapshot; the server only joins them.
++    Messages are kept as one JSON text each, and a request's are decoded afresh, so nothing a request changes in its
++    own lists reaches a snapshot; a text is held once however many snapshots (of however many conversations) hold it.
++    Bounded: STRATA_DELTA_KEEP snapshots (256) and STRATA_DELTA_MIB of held text (1024, in memory bytes, each text counted once
++    while any snapshot holds it), least recently used first."""
++
++    def __init__(self, keep: int = 256, max_bytes: int = 1 << 30):
++        self.keep, self.max_bytes = max(1, keep), max(1, max_bytes)
++        self.snaps = collections.OrderedDict()   # id -> texts
++        self.refs = {}                           # text -> [the one text object, snapshots holding it]: each held once
++        self.bytes = 0
++        self.lock = threading.Lock()
++
++    @staticmethod
++    def _text(m) -> str:
++        return json.dumps(m, ensure_ascii=False, separators=(",", ":"))
++
++    @staticmethod
++    def _size(t: str) -> int:
++        return sys.getsizeof(t)                   # what the text takes in memory (1, 2 or 4 bytes a character)
++
++    def join(self, req: dict):
++        """Replace a delta request's messages by the whole list (in place, in req); the snapshot's texts of the
++        joined head (for put(); None for a full request).  ValueError for a wrong shape, DeltaBaseUnknown for a
++        snapshot that is not held."""
++        d = req.pop("strata_delta", None)
++        if d is None:
++            return None
++        if not isinstance(d, dict) or not isinstance(d.get("base"), str) or isinstance(d.get("keep"), bool) \
++                or not isinstance(d.get("keep"), int) or d["keep"] < 0:
++            raise ValueError('strata_delta: {"base": "<snapshot id>", "keep": <whole number of messages, 0 or more>}')
++        new = req.get("messages")
++        if not isinstance(new, list):
++            raise ValueError("strata_delta: messages must be the list of the messages from index keep on")
++        with self.lock:
++            snap = self.snaps.get(d["base"])
++            if snap is None or d["keep"] > len(snap):
++                held = "not held" if snap is None else f"holds {len(snap)} messages, keep is {d['keep']}"
++                raise DeltaBaseUnknown(f"strata_delta: snapshot {d['base'][:16]} {held}; send the whole conversation")
++            self.snaps.move_to_end(d["base"])
++            head = snap[:d["keep"]]
++        req["messages"] = [json.loads(t) for t in head] + new
++        print(f"[strata] delta: snapshot {d['base'][:8]} keep {d['keep']} + {len(new)} new message(s)", flush=True)
++        return head
++
++    def put(self, req: dict, head=None):
++        """Keep this request's full message list (head: what join() returned for it); the "strata_snapshot" value
++        for its reply, or None when its texts alone are over the whole bound (then it is not kept)."""
++        msgs = req.get("messages") or []
++        head = head or []
++        texts = list(head)
++        for i in range(len(head), len(msgs)):
++            texts.append(self._text(msgs[i]))
++        sid = uuid.uuid4().hex
++        with self.lock:
++            fresh = sum(self._size(t) for t in texts if t not in self.refs)
++            if fresh > self.max_bytes or sum(map(self._size, texts)) > self.max_bytes:
++                return None                           # alone over the bound: not kept, so the bound holds
++            for i, t in enumerate(texts):
++                r = self.refs.get(t)
++                if r is None:
++                    self.refs[t] = [t, 1]
++                    self.bytes += self._size(t)
++                else:
++                    texts[i] = r[0]                   # the same text in any snapshot: one object, counted once
++                    r[1] += 1
++            self.snaps[sid] = texts
++            while len(self.snaps) > 1 and (len(self.snaps) > self.keep or self.bytes > self.max_bytes):
++                _, old = self.snaps.popitem(last=False)
++                for t in old:
++                    r = self.refs[t]
++                    r[1] -= 1
++                    if r[1] == 0:
++                        del self.refs[t]
++                        self.bytes -= self._size(t)
++        return {"id": sid, "messages": len(texts)}
++
++
++def _delta_store():
++    if os.environ.get("STRATA_DELTA", "0") != "1":
++        return None
++    try:
++        keep = int(os.environ.get("STRATA_DELTA_KEEP") or 256)
++        mib = float(os.environ.get("STRATA_DELTA_MIB") or 1024)
++        if keep < 1 or not math.isfinite(mib) or mib <= 0:
++            raise ValueError
++        max_bytes = int(mib * (1 << 20))
++    except (ValueError, OverflowError):
++        print("[strata] STRATA_DELTA_KEEP / STRATA_DELTA_MIB must be positive numbers: 256 snapshots, 1024 MiB",
++              flush=True)
++        keep, max_bytes = 256, 1024 << 20
++    return DeltaStore(keep, max_bytes)
++
++
++delta_store = _delta_store()
++
++
+ START_RETRIES = max(0, int(os.environ.get("STRATA_START_RETRIES", "3") or 0))
+ 
+ 
+@@ -7654,6 +7764,19 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
+         raise lost
+ 
+ 
++def with_snapshot(chunks, snapshot: dict):
++    """STRATA_DELTA: the snapshot id on the chunk that carries "usage" (the last one)."""
++    try:
++        for c in chunks:
++            if isinstance(c, dict) and "usage" in c:
++                c["strata_snapshot"] = snapshot
++            yield c
++    finally:
++        close = getattr(chunks, "close", None)
++        if close is not None:
++            close()
++
++
+ def structured_chunks(chunks, validator):
+     """Buffer structured streams so a client never receives unvalidated content.  A turn that calls a tool is not the
+     final answer: from its first call on, what was held goes out as it is and the rest streams unchecked, as
+@@ -8669,6 +8792,10 @@ def make_handler(svc: Service):
+                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+             except ModelBusy as e:
+                 self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
++            except DeltaBaseUnknown as e:                  # STRATA_DELTA: the client sends the whole conversation once
++                print(f"[strata] 409 {e}", flush=True)
++                self._json(409, {"error": {"type": "strata_delta_base_unknown", "code": "strata_delta_base_unknown",
++                                           "message": str(e)}})
+             except QueueWaitExpired as e:
+                 error = {"type": "rate_limit_error", "code": "queue_wait_timeout", "message": str(e)}
+                 self._note(error=error)
+@@ -9020,6 +9147,11 @@ def make_handler(svc: Service):
+                              "timings": timings})
+ 
+         def _openai(self, req):
++            delta_head = None
++            if delta_store is not None:
++                delta_head = delta_store.join(req)    # STRATA_DELTA: a "strata_delta" request gets its whole list (409 if not held)
++            elif "strata_delta" in req:
++                raise DeltaBaseUnknown("strata_delta: this server keeps no snapshots (STRATA_DELTA is off)")
+             req = svc.with_shared(req, "openai")
+             ck = req.get("prompt_cache_key")                  # OpenAI: a string the client groups requests by: checked and otherwise ignored (a slot is chosen by what it holds of the prompt, never by a key)
+             if ck is not None and (not isinstance(ck, str) or len(ck) > 1024):
+@@ -9085,14 +9217,20 @@ def make_handler(svc: Service):
+             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
++            snapshot = delta_store.put(req, delta_head) if delta_store is not None else None   # a request that got this far
+             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+                                {t["name"] for t in extra}) if use_mcp else None
+             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+             if validator is not None:
+                 chunks = structured_chunks(chunks, validator)
++            if snapshot is not None:
++                chunks = with_snapshot(chunks, snapshot)
+             chunks = self._capture(chunks, "openai")
+             if not req.get("stream"):
+-                return self._json(200, openai_collect(chunks))
++                out = openai_collect(chunks)
++                if snapshot is not None:
++                    out["strata_snapshot"] = snapshot
++                return self._json(200, out)
+             self._sse()
+             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
+             # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
+@@ -9106,9 +9244,11 @@ def make_handler(svc: Service):
+                     if c is None:
+                         self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                     elif split_usage and c.get("usage") is not None:
+-                        head = {k: v for k, v in c.items() if k != "usage"}
++                        head = {k: v for k, v in c.items() if k not in ("usage", "strata_snapshot")}
+                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
+                                 "choices": [], "usage": c["usage"]}
++                        if "strata_snapshot" in c:          # STRATA_DELTA: the snapshot rides on the last chunk
++                            tail["strata_snapshot"] = c["strata_snapshot"]
+                         for part in (head, tail):
+                             self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
+                     else:
+diff --git a/terminal/serve/test_strata_delta.py b/terminal/serve/test_strata_delta.py
+new file mode 100644
+index 000000000..8e696512c
+--- /dev/null
++++ b/terminal/serve/test_strata_delta.py
+@@ -0,0 +1,214 @@
++"""STRATA_DELTA: a chat request may send only its new messages plus {"strata_delta": {"base", "keep"}}; the server joins
++them to a snapshot it named in an earlier reply ("strata_snapshot").  A snapshot it does not hold is a 409 before
++anything runs; with the switch off nothing changes but that a delta request is a 409.
++
++    python -m unittest serve.test_strata_delta -v
++"""
++import json
++import sys
++import unittest
++import urllib.error
++import urllib.request
++from pathlib import Path
++
++from serve.frontend import ChatTemplate
++from serve.server import ByteTokenizer, MockEngine, Service, serve
++import serve.server as server
++
++ROOT = Path(__file__).resolve().parent.parent
++BIG = "B" * 4000                                   # a long part, as a picture's data: URL would be
++
++
++class DeltaText:
++    of = staticmethod(server.DeltaStore._text)
++
++
++def conv(n):
++    out = [{"role": "system", "content": "sys"}]
++    for i in range(n):
++        out.append({"role": "user", "content": [{"type": "text", "text": f"u{i}"}]})
++        out.append({"role": "assistant", "content": f"a{i}"})
++    out.append({"role": "user", "content": "last"})
++    return out
++
++
++class Delta(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        tok = ByteTokenizer()
++        cls.engine = MockEngine(tok, "hello there", max_context=8192)
++        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        cls.httpd = serve(cls.svc, port=0)
++        cls.url = f"http://127.0.0.1:{cls.httpd.server_address[1]}/v1/chat/completions"
++        cls.seen = []
++        cls.orig = server.openai_to_messages
++
++        def spy(req):
++            cls.seen.append(json.loads(json.dumps(req["messages"])))
++            return cls.orig(req)
++        server.openai_to_messages = spy
++
++    @classmethod
++    def tearDownClass(cls):
++        server.openai_to_messages = cls.orig
++        server.delta_store = None
++        cls.httpd.shutdown()
++        cls.httpd.server_close()
++
++    def setUp(self):
++        server.delta_store = server.DeltaStore(keep=4, max_bytes=1 << 30)
++        self.seen.clear()
++
++    def post(self, body, stream=False):
++        body = dict(body, max_tokens=8, stream=stream)
++        rq = urllib.request.Request(self.url, json.dumps(body).encode(), {"Content-Type": "application/json"})
++        try:
++            with urllib.request.urlopen(rq, timeout=30) as r:
++                raw = r.read().decode()
++                status = r.status
++        except urllib.error.HTTPError as e:
++            return e.code, json.loads(e.read())
++        if not stream:
++            return status, json.loads(raw)
++        chunks = [json.loads(l[6:]) for l in raw.splitlines() if l.startswith("data: {")]
++        return status, chunks
++
++    def test_full_request_names_a_snapshot(self):
++        msgs = conv(2)
++        status, body = self.post({"messages": msgs})
++        self.assertEqual(status, 200, body)
++        self.assertEqual(body["strata_snapshot"]["messages"], len(msgs))
++        self.assertIsInstance(body["strata_snapshot"]["id"], str)
++
++    def test_stream_names_it_on_the_usage_chunk(self):
++        status, chunks = self.post({"messages": conv(1)}, stream=True)
++        self.assertEqual(status, 200)
++        with_usage = [c for c in chunks if "usage" in c]
++        self.assertEqual(len(with_usage), 1)
++        self.assertEqual(with_usage[0]["strata_snapshot"]["messages"], len(conv(1)))
++        self.assertFalse(any("strata_snapshot" in c for c in chunks if "usage" not in c))
++
++    def test_include_usage_puts_it_on_the_last_chunk(self):
++        """v0.2.28's stream_options.include_usage: the usage rides in its own last chunk (choices []); the snapshot
++        goes with it, so it stays on the last chunk."""
++        status, chunks = self.post({"messages": conv(1), "stream_options": {"include_usage": True}}, stream=True)
++        self.assertEqual(status, 200)
++        self.assertEqual(chunks[-1]["choices"], [])
++        self.assertEqual(chunks[-1]["strata_snapshot"]["messages"], len(conv(1)))
++        self.assertFalse(any("strata_snapshot" in c for c in chunks[:-1]))
++
++    def test_delta_joins_to_the_same_conversation(self):
++        full = conv(3)
++        full[1]["content"].append({"type": "text", "text": BIG})
++        _, b1 = self.post({"messages": full[:-1] + [{"role": "user", "content": "x"}]})
++        snap = b1["strata_snapshot"]
++        keep = len(full) - 1
++        status, b2 = self.post({"messages": [full[-1]], "strata_delta": {"base": snap["id"], "keep": keep}})
++        self.assertEqual(status, 200, b2)
++        self.assertEqual(self.seen[-1], full)               # exactly the list a full request would have had
++        self.assertEqual(b2["strata_snapshot"]["messages"], len(full))
++        # a shorter keep (a branch from an earlier point) and a delta of a delta
++        _, b3 = self.post({"messages": [{"role": "user", "content": "y"}],
++                           "strata_delta": {"base": b2["strata_snapshot"]["id"], "keep": 3}})
++        self.assertEqual(self.seen[-1], full[:3] + [{"role": "user", "content": "y"}])
++        self.assertEqual(b3["strata_snapshot"]["messages"], 4)
++
++    def test_unknown_base_and_too_large_keep_are_409(self):
++        status, body = self.post({"messages": [{"role": "user", "content": "x"}],
++                                  "strata_delta": {"base": "nope", "keep": 1}})
++        self.assertEqual(status, 409)
++        self.assertEqual(body["error"]["type"], "strata_delta_base_unknown")
++        _, b1 = self.post({"messages": conv(1)})
++        status, body = self.post({"messages": [{"role": "user", "content": "x"}],
++                                  "strata_delta": {"base": b1["strata_snapshot"]["id"], "keep": 99}})
++        self.assertEqual(status, 409)
++        self.assertIn("strata_delta_base_unknown", json.dumps(body))
++        self.assertEqual(len(self.seen), 1)                  # neither 409 reached the request's preparation
++
++    def test_bad_shape_is_400(self):
++        for d in ({"base": 1, "keep": 1}, {"base": "x"}, {"base": "x", "keep": -1}, {"base": "x", "keep": True}, "x"):
++            status, _ = self.post({"messages": [{"role": "user", "content": "x"}], "strata_delta": d})
++            self.assertEqual(status, 400, d)
++
++    def test_eviction_is_least_recently_used(self):
++        ids = [self.post({"messages": conv(1) + [{"role": "user", "content": f"q{i}"}]})[1]["strata_snapshot"]["id"]
++               for i in range(5)]                            # keep=4: the first is gone
++        status, _ = self.post({"messages": [{"role": "user", "content": "x"}], "strata_delta": {"base": ids[0], "keep": 1}})
++        self.assertEqual(status, 409)
++        status, _ = self.post({"messages": [{"role": "user", "content": "x"}], "strata_delta": {"base": ids[1], "keep": 1}})
++        self.assertEqual(status, 200)
++
++    def test_snapshots_share_the_head(self):
++        msgs = conv(4)
++        self.post({"messages": msgs})
++        before = server.delta_store.bytes
++        self.post({"messages": msgs + [{"role": "assistant", "content": "z"}, {"role": "user", "content": "w"}]})
++        snaps = list(server.delta_store.snaps.values())
++        self.assertTrue(all(a is b for a, b in zip(snaps[0], snaps[1])))
++        added = server.delta_store.bytes - before
++        self.assertEqual(added, sys.getsizeof(DeltaText.of({"role": "assistant", "content": "z"})) +
++                         sys.getsizeof(DeltaText.of({"role": "user", "content": "w"})))
++
++    def test_bytes_follow_what_is_held(self):
++        """review: a head shared by a delta outlives the snapshot that encoded it; its bytes must stay counted"""
++        st = server.DeltaStore(keep=1000, max_bytes=20_000)
++        for c in range(7):
++            big = [{"role": "user", "content": f"{c}" + "x" * 9000}]
++            req = {"messages": big}
++            sid = st.put(req)["id"]
++            d = {"messages": [{"role": "user", "content": "more"}], "strata_delta": {"base": sid, "keep": 1}}
++            st.put(d, st.join(d))
++            held = {id(t): sys.getsizeof(t) for texts in st.snaps.values() for t in texts}
++            self.assertEqual(st.bytes, sum(held.values()))
++            self.assertLessEqual(st.bytes, 20_000)
++        self.assertEqual({id(r[0]) for r in st.refs.values()}, {id(t) for texts in st.snaps.values() for t in texts})
++
++    def test_alternating_conversations_share_their_texts(self):
++        """review (Fable): sharing by content, not only with the newest snapshot"""
++        st = server.DeltaStore(keep=100, max_bytes=1 << 30)
++        a = [{"role": "user", "content": "A" * 50_000}]
++        b = [{"role": "user", "content": "B" * 50_000}]
++        for i in range(5):
++            st.put({"messages": a + [{"role": "user", "content": f"a{i}"}]})
++            st.put({"messages": b + [{"role": "user", "content": f"b{i}"}]})
++        self.assertLess(st.bytes, 2 * 50_000 + 20_000)       # each long head once, not ten times
++        self.assertEqual(len({id(s[0]) for s in st.snaps.values()}), 2)
++
++    def test_bad_limits_fall_back(self):
++        import os
++        for keep, mib in (("abc", "1"), ("1", "nan"), ("1", "inf"), ("0", "1"), ("1", "-5")):
++            os.environ.update(STRATA_DELTA="1", STRATA_DELTA_KEEP=keep, STRATA_DELTA_MIB=mib)
++            try:
++                st = server._delta_store()
++            finally:
++                for k in ("STRATA_DELTA", "STRATA_DELTA_KEEP", "STRATA_DELTA_MIB"):
++                    os.environ.pop(k, None)
++            self.assertEqual((st.keep, st.max_bytes), (256, 1024 << 20), (keep, mib))
++
++    def test_a_client_cannot_name_the_head(self):
++        """review (Codex): the joined head travels only from join() to put(), never in the request"""
++        msgs = conv(1)
++        status, body = self.post({"messages": msgs, "_strata_delta_head": ["{\"role\":\"user\",\"content\":\"forged\"}"]})
++        self.assertEqual(status, 200)
++        snap = list(server.delta_store.snaps.values())[-1]
++        self.assertEqual([json.loads(x) for x in snap], msgs)
++
++    def test_bytes_are_memory_and_an_oversized_one_is_not_kept(self):
++        st = server.DeltaStore(keep=10, max_bytes=150)
++        self.assertEqual(st.put({"messages": [{"role": "user", "content": "ä" * 20}]})["messages"], 1)
++        self.assertEqual(st.bytes, sys.getsizeof(server.DeltaStore._text({"role": "user", "content": "ä" * 20})))
++        self.assertIsNone(st.put({"messages": [{"role": "user", "content": "x" * 200}]}))
++        self.assertEqual(len(st.snaps), 1)
++
++    def test_off_changes_nothing_but_refuses_a_delta(self):
++        server.delta_store = None
++        status, body = self.post({"messages": conv(1)})
++        self.assertEqual(status, 200)
++        self.assertNotIn("strata_snapshot", body)
++        status, body = self.post({"messages": [{"role": "user", "content": "x"}], "strata_delta": {"base": "a", "keep": 0}})
++        self.assertEqual(status, 409)
++        self.assertEqual(body["error"]["type"], "strata_delta_base_unknown")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/terminal/serve/test_strata_delta_snapshot.py b/terminal/serve/test_strata_delta_snapshot.py
+new file mode 100644
+index 000000000..f391581d9
+--- /dev/null
++++ b/terminal/serve/test_strata_delta_snapshot.py
+@@ -0,0 +1,182 @@
++"""STRATA_DELTA on 0.2.36 (port review): the snapshot a request leaves is exactly the message list the client sent, though
++put() runs after Service.prepare (228m server.py:10389).  prepare works on openai_to_messages' copies and rewrites
++some of them (a tool picture reference, a picture's source); none of that may reach the snapshot, or the next delta
++request would be joined to a head the client never sent.  The second test takes the NemoChonk picture path (INFO
++images=1, nemochonk_kind.write_images): a picture sent in full and the same picture joined from a snapshot are
++written as the same bytes, which the ncx engine identifies them by (FNV-1a over the file, ncx_serve.inc).
++
++    python -m unittest serve.test_strata_delta_snapshot -v
++"""
++import base64
++import copy
++import hashlib
++import json
++import struct
++import unittest
++import urllib.error
++import urllib.request
++import zlib
++from pathlib import Path
++
++from serve.frontend import ChatTemplate
++from serve.server import ByteTokenizer, MockEngine, Service, serve
++import serve.nemochonk_kind as nemochonk_kind
++import serve.server as server
++
++ROOT = Path(__file__).resolve().parent.parent
++
++
++def png(w=3, h=2, rgb=(200, 30, 90)) -> bytes:
++    """A small valid PNG (no Pillow needed): Vision.normalize passes PNG through unchanged."""
++    def chunk(kind, data):
++        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
++    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
++    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
++            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
++
++
++PICTURE = "data:image/png;base64," + base64.b64encode(png()).decode()
++
++
++def rich_conversation():
++    """Every message shape openai_to_messages rewrites: developer -> system, parts -> text, tool calls (arguments
++    as a JSON string, parsed), a tool result with its call id, reasoning_content, a late system message."""
++    return [
++        {"role": "developer", "content": [{"type": "text", "text": "be brief"}]},
++        {"role": "user", "content": [{"type": "text", "text": "what is the weather"}, {"type": "text", "text": "in Bern"}]},
++        {"role": "assistant", "content": None, "reasoning_content": "call the tool",
++         "tool_calls": [{"id": "call_1", "type": "function",
++                         "function": {"name": "weather", "arguments": "{\"city\": \"Bern\"}"}}]},
++        {"role": "tool", "tool_call_id": "call_1", "content": "sunny, 21 C"},
++        {"role": "assistant", "content": "Sunny, 21 C."},
++        {"role": "system", "content": "answer in German from now on"},
++        {"role": "user", "content": "und morgen?"},
++    ]
++
++
++TOOLS = [{"type": "function", "function": {"name": "weather", "description": "the weather",
++                                           "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
++
++
++class Client:
++    def post(self, body, stream=False):
++        body = dict(body, max_tokens=8, stream=stream)
++        rq = urllib.request.Request(self.url, json.dumps(body).encode(), {"Content-Type": "application/json"})
++        try:
++            with urllib.request.urlopen(rq, timeout=30) as r:
++                raw = r.read().decode()
++                status = r.status
++        except urllib.error.HTTPError as e:
++            return e.code, json.loads(e.read())
++        if not stream:
++            return status, json.loads(raw)
++        return status, [json.loads(l[6:]) for l in raw.splitlines() if l.startswith("data: {")]
++
++    @staticmethod
++    def held(snapshot_id):
++        return [json.loads(t) for t in server.delta_store.snaps[snapshot_id]]
++
++
++class SnapshotIsTheRequest(Client, unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        tok = ByteTokenizer()
++        cls.engine = MockEngine(tok, "hello there", max_context=16384)
++        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        cls.httpd = serve(cls.svc, port=0)
++        cls.url = f"http://127.0.0.1:{cls.httpd.server_address[1]}/v1/chat/completions"
++
++    @classmethod
++    def tearDownClass(cls):
++        server.delta_store = None
++        cls.httpd.shutdown()
++        cls.httpd.server_close()
++
++    def setUp(self):
++        server.delta_store = server.DeltaStore(keep=16, max_bytes=1 << 30)
++
++    def test_full_then_delta_snapshot_equals_what_was_sent(self):
++        for stream in (False, True):
++            with self.subTest(stream=stream):
++                sent = rich_conversation()
++                original = copy.deepcopy(sent)
++                status, body = self.post({"messages": sent, "tools": TOOLS}, stream=stream)
++                self.assertEqual(status, 200, body)
++                snap = body["strata_snapshot"] if not stream else [c for c in body if "strata_snapshot" in c][-1]["strata_snapshot"]
++                self.assertEqual(self.held(snap["id"]), original)
++                more = [{"role": "assistant", "content": "Morgen auch."},
++                        {"role": "user", "content": [{"type": "text", "text": "danke"}]}]
++                status, body = self.post({"messages": copy.deepcopy(more), "tools": TOOLS,
++                                          "strata_delta": {"base": snap["id"], "keep": len(original)}}, stream=stream)
++                self.assertEqual(status, 200, body)
++                snap2 = body["strata_snapshot"] if not stream else [c for c in body if "strata_snapshot" in c][-1]["strata_snapshot"]
++                self.assertEqual(snap2["messages"], len(original) + len(more))
++                self.assertEqual(self.held(snap2["id"]), original + more)
++                self.assertEqual(self.held(snap["id"]), original)            # the base is unchanged by the delta
++
++    def test_tool_picture_reference_rewrite_stays_out(self):
++        """prepare() rewrites a strata-tool-media: picture it cannot find into a text part, in place (server.py
++        _prepare): on the template's copy, so the snapshot keeps the reference as sent."""
++        sent = [{"role": "user", "content": [{"type": "text", "text": "look"},
++                                             {"type": "image_url", "image_url": {"url": "strata-tool-media:" + "a" * 64 + ".png"}}]}]
++        original = copy.deepcopy(sent)
++        status, body = self.post({"messages": sent})
++        if status != 200:                                    # a server that refuses the reference keeps no snapshot
++            self.assertEqual(len(server.delta_store.snaps), 0, body)
++            self.skipTest(f"tool picture reference refused here: {status} {body}")
++        self.assertEqual(self.held(body["strata_snapshot"]["id"]), original)
++
++
++class NemoChonkPictures(Client, unittest.TestCase):
++    """The picture path of the ncx engine (INFO images=1, engine=ncx): files written by nemochonk_kind.write_images."""
++
++    @classmethod
++    def setUpClass(cls):
++        tok = ByteTokenizer()
++        cls.engine = MockEngine(tok, "hello there", max_context=16384)
++        cls.engine.info = {"images": 1}                      # no "engine": ncx here, so serve does not expand [IMG] cells for a byte tokenizer
++        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        cls.svc.nemochonk = True                             # only the picture branch of prepare() reads it on this path
++        cls.httpd = serve(cls.svc, port=0)
++        cls.url = f"http://127.0.0.1:{cls.httpd.server_address[1]}/v1/chat/completions"
++        cls.orig_write = nemochonk_kind.write_images
++        cls.written = []
++
++        def spy(sources, load, normalize, cancel=None, folder=None):
++            paths = cls.orig_write(sources, load, normalize, cancel, folder)
++            cls.written.append([hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths])
++            return paths
++        nemochonk_kind.write_images = spy
++
++    @classmethod
++    def tearDownClass(cls):
++        nemochonk_kind.write_images = cls.orig_write
++        server.delta_store = None
++        cls.httpd.shutdown()
++        cls.httpd.server_close()
++
++    def setUp(self):
++        server.delta_store = server.DeltaStore(keep=16, max_bytes=1 << 30)
++        self.written.clear()
++
++    def test_picture_full_and_joined_are_the_same_file(self):
++        first = [{"role": "user", "content": [{"type": "text", "text": "what is this"},
++                                              {"type": "image_url", "image_url": {"url": PICTURE}}]}]
++        original = copy.deepcopy(first)
++        status, b1 = self.post({"messages": first})
++        self.assertEqual(status, 200, b1)
++        self.assertEqual(self.held(b1["strata_snapshot"]["id"]), original)   # the data: URL, not the written file's path
++        turn2 = [{"role": "assistant", "content": "a red square"}, {"role": "user", "content": "and the size?"}]
++        status, b2 = self.post({"messages": copy.deepcopy(turn2), "strata_delta": {"base": b1["strata_snapshot"]["id"], "keep": 1}})
++        self.assertEqual(status, 200, b2)
++        status, b3 = self.post({"messages": copy.deepcopy(original + turn2)})   # the same conversation sent in full
++        self.assertEqual(status, 200, b3)
++        self.assertEqual(len(self.written), 3)
++        self.assertEqual(self.written[1], self.written[0])
++        self.assertEqual(self.written[2], self.written[1])
++        self.assertEqual(self.held(b2["strata_snapshot"]["id"]), original + turn2)
++        self.assertEqual(self.held(b3["strata_snapshot"]["id"]), original + turn2)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.42.0.windows.2
+

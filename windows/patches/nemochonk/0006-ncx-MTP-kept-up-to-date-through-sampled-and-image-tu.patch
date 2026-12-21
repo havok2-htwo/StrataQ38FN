@@ -1,0 +1,799 @@
+From e11e95c6b347f7c7523308f9db7dbd27153f561e Mon Sep 17 00:00:00 2001
+From: havok2-htwo <65780686+havok2-htwo@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:53:31 +0100
+Subject: [PATCH 6/7] ncx: MTP kept up to date through sampled and image turns;
+ exact speculative sampling (--spec-sampled, default 1)
+
+Step 6a (critique A10/C8): the plain loop writes the MTP cell of each fed token (NCX_MTP_UPKEEP), and
+image requests keep their MTP cells, which read the image rows by position (Engine::img_row_at) instead of
+consuming the trunk's img_next (NCX_MTP_IMG). A later greedy turn after a sampled or a picture turn now
+drafts with MTP instead of running without it for the rest of the chat.
+
+Step 6b (critique A7/C7): sampled requests go through spec2_cycle too, with a Spec2 of their own and a
+host acceptance built on ncx_sample (moved to ncx_sample.hpp): accept draft d with p(d), else sample the
+row without d, the bonus from the last row. Rows are copied only as far as the acceptance reads them, the
+support comes from a linear min_p scan (ncx_sample's partial_sort path for top_p < 1, top_k, min_p 0).
+ncx_sample_test checks the math with chi-square tests against ncx_sample. NCX_SAMPLE_FAST=1 puts the
+plain loop on the same scan.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/nemochonk/CMakeLists.txt          |   7 +
+ engine/src/nemochonk/ncx/ncx_main.cu         |  25 +-
+ engine/src/nemochonk/ncx/ncx_sample.hpp      | 181 ++++++++++++++
+ engine/src/nemochonk/ncx/ncx_sample_test.cpp | 234 +++++++++++++++++++
+ engine/src/nemochonk/ncx/ncx_serve.inc       |  90 ++++---
+ engine/src/nemochonk/ncx/ncx_spec2.inc       |  45 +++-
+ 6 files changed, 537 insertions(+), 45 deletions(-)
+ create mode 100644 engine/src/nemochonk/ncx/ncx_sample.hpp
+ create mode 100644 engine/src/nemochonk/ncx/ncx_sample_test.cpp
+
+diff --git a/engine/src/nemochonk/CMakeLists.txt b/engine/src/nemochonk/CMakeLists.txt
+index b703f32e9..9d7337c0e 100644
+--- a/engine/src/nemochonk/CMakeLists.txt
++++ b/engine/src/nemochonk/CMakeLists.txt
+@@ -259,6 +259,13 @@ if(_nc_standalone OR STRATA_BUILD_TESTS)
+   add_test(NAME ncx_convtier COMMAND ncx_convtier_test)
+ endif()
+ 
++# ---- ncx serve sampler + exact speculative sampling (host-only header ncx_sample.hpp, --spec-sampled): unit test, no GPU needed ----
++add_executable(ncx_sample_test ncx/ncx_sample_test.cpp)
++target_include_directories(ncx_sample_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx)
++if(_nc_standalone OR STRATA_BUILD_TESTS)
++  add_test(NAME ncx_sample COMMAND ncx_sample_test 200000)
++endif()
++
+ # ---- ncx CPU routed experts (nc-cuda lane): compute VRAM-pool misses in place on the CPU from RAM slabs ----
+ # Baseline TU (pool, scalar kernels, dispatch) + AVX2 / AVX-512 TUs with per-file flags, chosen at runtime.
+ set(_ncx_cpuexp_srcs ncx/ncx_cpu_expert.cpp)
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 89b212fc9..5444a29c8 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -20,6 +20,7 @@
+ #include "ncx_peer.hpp"
+ #include "ncx_vision.hpp"
+ #include "ncx_convtier.hpp"  // the SSD conversation tier (host C++, global scope: ncx_serve.inc is included inside this file's anonymous namespace)
++#include "ncx_sample.hpp"    // the serve sampler + the exact speculative sampling acceptance (--spec-sampled; host C++, unit-tested by ncx_sample_test)
+ #include "nc_pdl.cuh"
+ #include "strata/core/conversation_memory.hpp"  // evict_for_ram: the conversation-cache RAM gate (header-only template)
+ 
+@@ -726,6 +727,16 @@ struct Engine {
+     bool img_active = false;
+     std::vector<uint16_t> img_emb;  // [img_count, 3072] bf16 rows from the vision encoder
+     size_t img_count = 0, img_next = 0;
++    // The request's tokens [img_ids_lo, img_ids_hi) whose [IMG] (10) placeholders take img_emb in order (ncx serve): the MTP's K/V-only
++    // cells read the row of a position by index (img_row_at) instead of consuming img_next, which belongs to the trunk (critique C8).
++    const int* img_ids = nullptr;
++    int img_ids_lo = 0, img_ids_hi = 0;
++    long img_row_at(int pos) const {
++        if (!img_active || !img_ids) return -1;
++        long r = 0;
++        for (int i = img_ids_lo; i < std::min(pos, img_ids_hi); ++i) r += (img_ids[i] == 10);
++        return r;
++    }
+     std::vector<std::pair<uint64_t, cudaGraphExec_t>> seg_graphs;
+     int32_t* d_amax_id = nullptr;
+     float* d_amax_val = nullptr;
+@@ -1257,11 +1268,17 @@ struct Engine {
+         }
+     }
+ 
+-    void embed_rows(const int* ids, int T) {
++    // img_row0 >= 0: the [IMG] rows start at that index and img_next is left alone (the MTP's cells, img_row_at); -1: the trunk's own
++    // sequential injection
++    void embed_rows(const int* ids, int T, long img_row0 = -1) {
+         for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
+         CK(cudaMemcpyAsync(d_emb_raw, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
+         ncx::launch_decode_bf16(embed_t->code, d_emb_raw, T, H, embed_t->fwht, d_e8p, d_emb, st);
+-        if (img_active)  // [IMG] (id 10) positions take the next row of the vision encoder output
++        if (img_active && img_row0 >= 0) {
++            size_t r = (size_t)img_row0;
++            for (int t = 0; t < T; ++t)
++                if (ids[t] == 10 && r < img_count) { CK(cudaMemcpyAsync(d_emb + (size_t)t * H, img_emb.data() + r * H, (size_t)H * 2, cudaMemcpyHostToDevice, st)); ++r; }
++        } else if (img_active)  // [IMG] (id 10) positions take the next row of the vision encoder output
+             for (int t = 0; t < T; ++t)
+                 if (ids[t] == 10 && img_next < img_count) { CK(cudaMemcpyAsync(d_emb + (size_t)t * H, img_emb.data() + img_next * H, (size_t)H * 2, cudaMemcpyHostToDevice, st)); ++img_next; }
+     }
+@@ -4666,6 +4683,7 @@ int main(int argc, char** argv) {
+         else if (a == "--vram-reserve") g_vram_reserve_mib = std::atof(nx().c_str()) * 1024.0;
+         else if (a == "--predict") predict_arg = nx();
+         else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
++        else if (a == "--spec-sampled") g_spec_sampled = std::atoi(nx().c_str());
+         else if (a == "--no-mtp") no_mtp_arg = true;
+         else if (a == "--no-look") no_look_arg = true;
+         else if (a == "--no-pred") no_pred_arg = true;
+@@ -4790,7 +4808,8 @@ int main(int argc, char** argv) {
+         const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch + e.peer_expert_count) / (double)std::max<size_t>(1, e.pack.experts.size());
+         g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0);
+         if (g_serve_spec) gdp_hist_setup(e);
+-        std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
++        std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)%s\n", g_serve_spec ? "on" : "off", 100.0 * covered,
++                     g_serve_spec && g_spec_sampled ? ", sampled requests too (--spec-sampled 1: exact speculative sampling)" : "");
+         // The SSD tier of the conversation cache (ncx_convtier.hpp; step 3 of the 228m conversation-cache port): NCX_CONV_TIER_DIR turns
+         // it on, next to --conversation-cache-mib.  NCX_-prefixed, so the 228m engine (STRATA_CONV_TIER_*) never reads them.
+         NcxConvTier conv_tier;
+diff --git a/engine/src/nemochonk/ncx/ncx_sample.hpp b/engine/src/nemochonk/ncx/ncx_sample.hpp
+new file mode 100644
+index 000000000..8c16f5da3
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_sample.hpp
+@@ -0,0 +1,181 @@
++// ncx_sample.hpp - the host sampler of `ncx serve` (ncx_sample, moved here unchanged from ncx_serve.inc) and the exact speculative
++// sampling built on it (--spec-sampled, critique A7/C7 of the NemoChonk port plan).  Pure std: ncx_sample_test.cpp checks the
++// acceptance math against ncx_sample without a GPU.
++//
++// Speculative sampling with point-mass drafts (MTP, history lookup and predicted outputs all propose one token, not a distribution):
++// for draft d_j and the target distribution p_j of verify row j (temperature / top_k / top_p / min_p exactly as ncx_sample builds it),
++//   accept d_j with probability p_j(d_j);
++//   on a reject, emit a sample of p_j with d_j removed and renormalised, and stop;
++//   when every draft is accepted, emit a sample of the next row's p_K (the bonus).
++// Each emitted token then has exactly the distribution a plain sampled step gives (Leviathan et al. 2023 / Chen et al. 2023 with
++// q = a point mass), whatever the drafts were: the drafts only decide how many tokens one window commits.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <random>
++#include <vector>
++
++// host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
++static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
++    const int NC = 512;
++    auto safe_lg = [&](int id) -> float {
++        const float v = lg[(size_t)id];
++        return std::isfinite(v) ? v : -1e30f;
++    };
++    std::vector<int> idx(lg.size());
++    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
++    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
++    int n = NC;
++    if (top_k > 0) n = std::min(n, top_k);
++    std::vector<double> p((size_t)n);
++    const double mx = safe_lg(idx[0]);
++    double sum = 0;
++    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((safe_lg(idx[(size_t)i]) - mx) / temp); sum += p[(size_t)i]; }
++    if (!(sum > 0.0) || !std::isfinite(sum)) return idx[0];
++    for (auto& v : p) v /= sum;
++    int keep = n;
++    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
++    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
++    double tot = 0;
++    for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
++    if (!(tot > 0.0) || !std::isfinite(tot)) return idx[0];
++    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
++    for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return idx[(size_t)i]; }
++    return idx[0];
++}
++
++struct NcxSampleCfg {
++    float temp = 1.f, top_p = 1.f, min_p = 0.005f;
++    int top_k = 0;
++};
++
++// The distribution ncx_sample draws from, as (ids, weights) with weights in ncx_sample's order (descending logit); the weights need
++// not sum to 1.  Two ways to the same set:
++//   fast  (temp > 0, min_p > 0, top_p >= 1, and the min_p support fits the top 512 / top_k): two linear scans (max, then the ids with
++//         exp((l - max) / temp) >= min_p, which is ncx_sample's "p_i >= min_p * p_0").  The weights are the same exp values (ncx_sample
++//         divides them by its top-512 sum first: a common factor).  ~0.1 ms per 262K row instead of ncx_sample's partial_sort (A7).
++//   exact (everything else: top_p < 1 normalises over the top 512, so it needs them): ncx_sample's own steps.
++// `fast_used` (optional) tells which one ran (the unit test covers both).
++struct NcxSampleDist {
++    std::vector<int> ids;
++    std::vector<double> w;
++    double tot = 0;
++    std::vector<int> scratch;
++    double weight_of(int id) const {
++        for (size_t i = 0; i < ids.size(); ++i) if (ids[i] == id) return w[i];
++        return 0.0;
++    }
++};
++
++static void ncx_sample_dist(const float* lg, size_t nv, const NcxSampleCfg& sc, NcxSampleDist& d, bool allow_fast = true, bool* fast_used = nullptr) {
++    const int NC = 512;
++    d.ids.clear();
++    d.w.clear();
++    d.tot = 0;
++    if (fast_used) *fast_used = false;
++    auto safe_lg = [&](int id) -> float {
++        const float v = lg[(size_t)id];
++        return std::isfinite(v) ? v : -1e30f;
++    };
++    const int n_cap = sc.top_k > 0 ? std::min(NC, sc.top_k) : NC;
++    if (allow_fast && sc.temp > 0.f && sc.min_p > 0.f && sc.top_p >= 1.0f && nv >= (size_t)NC) {
++        // NaN compares false (skipped); +inf as the max sends the row to the exact path (ncx_sample maps it to -1e30)
++        float mxf = -INFINITY;
++        for (size_t i = 0; i < nv; ++i) mxf = lg[i] > mxf ? lg[i] : mxf;
++        if (std::isfinite(mxf)) {
++            const double mx = mxf;
++            // a float pre-filter a little looser than the double test below (no id the test keeps can fail it)
++            const float thr = (float)(mx + (double)sc.temp * std::log((double)sc.min_p)) - 1e-3f * std::max(1.0f, std::fabs(mxf));
++            d.scratch.clear();
++            bool over = false;
++            for (size_t i = 0; i < nv; ++i) {
++                if (lg[i] >= thr) {
++                    if (!std::isfinite(lg[i])) continue;
++                    if (std::exp(((double)lg[i] - mx) / sc.temp) >= (double)sc.min_p) {
++                        d.scratch.push_back((int)i);
++                        if ((int)d.scratch.size() > n_cap) { over = true; break; }
++                    }
++                }
++            }
++            if (!over && !d.scratch.empty()) {
++                // ncx_sample's order (descending logit); equal logits have equal weights, so their order does not change the distribution
++                std::sort(d.scratch.begin(), d.scratch.end(), [&](int a, int b) { return lg[(size_t)a] > lg[(size_t)b] || (lg[(size_t)a] == lg[(size_t)b] && a < b); });
++                d.ids = d.scratch;
++                d.w.resize(d.ids.size());
++                for (size_t i = 0; i < d.ids.size(); ++i) { d.w[i] = std::exp(((double)lg[(size_t)d.ids[i]] - mx) / sc.temp); d.tot += d.w[i]; }
++                if (d.tot > 0.0 && std::isfinite(d.tot)) {
++                    if (fast_used) *fast_used = true;
++                    return;
++                }
++                d.ids.clear();
++                d.w.clear();
++                d.tot = 0;
++            }
++        }
++    }
++    // the exact path: ncx_sample's steps without the draw
++    std::vector<int>& idx = d.scratch;
++    idx.resize(nv);
++    for (size_t i = 0; i < nv; ++i) idx[i] = (int)i;
++    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
++    const int n = n_cap;
++    std::vector<double> p((size_t)n);
++    const double mx = safe_lg(idx[0]);
++    double sum = 0;
++    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((safe_lg(idx[(size_t)i]) - mx) / sc.temp); sum += p[(size_t)i]; }
++    auto point = [&]() { d.ids.assign(1, idx[0]); d.w.assign(1, 1.0); d.tot = 1.0; };
++    if (!(sum > 0.0) || !std::isfinite(sum)) { point(); return; }
++    for (auto& v : p) v /= sum;
++    int keep = n;
++    if (sc.min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < sc.min_p * p[0]) { keep = i; break; } }
++    if (sc.top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= sc.top_p) { keep = i + 1; break; } } }
++    double tot = 0;
++    for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
++    if (!(tot > 0.0) || !std::isfinite(tot)) { point(); return; }
++    d.ids.assign(idx.begin(), idx.begin() + keep);
++    d.w.assign(p.begin(), p.begin() + keep);
++    d.tot = tot;
++}
++
++// one draw from `d`, leaving out `excl` (-1: none); ncx_sample's walk (r in [0, tot), first cumulative weight >= r)
++static int ncx_sample_draw(const NcxSampleDist& d, int excl, std::mt19937_64& rng) {
++    double tot = 0;
++    for (size_t i = 0; i < d.ids.size(); ++i) if (d.ids[i] != excl) tot += d.w[i];
++    if (!(tot > 0.0)) {  // nothing but the excluded id has weight (rounding): the most likely other id, else the excluded one
++        for (size_t i = 0; i < d.ids.size(); ++i) if (d.ids[i] != excl) return d.ids[i];
++        return d.ids.empty() ? excl : d.ids[0];
++    }
++    const double r = std::uniform_real_distribution<double>(0.0, tot)(rng);
++    double c = 0;
++    int last = -1;
++    for (size_t i = 0; i < d.ids.size(); ++i) {
++        if (d.ids[i] == excl) continue;
++        c += d.w[i];
++        last = d.ids[i];
++        if (r <= c) return d.ids[i];
++    }
++    return last;
++}
++
++// The acceptance of one verify window: `rows` = K + 1 logits rows of `nv` floats (row j = the target after the window's row j), `drafts`
++// = d_1..d_K.  Returns n_acc (the accepted drafts, a prefix) and writes out[0..n_acc]: out[j] = drafts[j] for j < n_acc, out[n_acc] =
++// the residual sample of the first rejected row, or the bonus sample of row K when all are accepted.  Row j > n_acc is never read
++// (`row_at` may fetch rows lazily).  Uniforms and draws come from `rng` (the request's seeded stream).
++template <class RowAt>
++static int ncx_spec_accept(RowAt row_at, size_t nv, const int* drafts, int K, const NcxSampleCfg& sc, std::mt19937_64& rng, int* out,
++                           NcxSampleDist& d, bool allow_fast = true) {
++    for (int j = 0; j < K; ++j) {
++        ncx_sample_dist(row_at(j), nv, sc, d, allow_fast);
++        const double pj = d.tot > 0.0 ? d.weight_of(drafts[j]) / d.tot : 0.0;
++        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
++        if (u < pj) { out[j] = drafts[j]; continue; }
++        out[j] = ncx_sample_draw(d, drafts[j], rng);
++        return j;
++    }
++    ncx_sample_dist(row_at(K), nv, sc, d, allow_fast);
++    out[K] = ncx_sample_draw(d, -1, rng);
++    return K;
++}
+diff --git a/engine/src/nemochonk/ncx/ncx_sample_test.cpp b/engine/src/nemochonk/ncx/ncx_sample_test.cpp
+new file mode 100644
+index 000000000..0a129ba34
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_sample_test.cpp
+@@ -0,0 +1,234 @@
++// ncx_sample_test.cpp - unit test of the exact speculative sampling of `ncx serve` (ncx_sample.hpp, --spec-sampled), host only.
++//   1. ncx_sample_dist (fast and exact path) is the distribution ncx_sample draws from: same ids and normalised weights, and ncx_sample's
++//      own draws fit it (chi-square).
++//   2. ncx_spec_accept: for synthetic verify windows (K drafts, K + 1 rows) the token emitted at depth j, given that drafts 0..j-1 were
++//      accepted, is distributed as ncx_sample's p_j (chi-square, 1e6 windows), and the acceptance rate of d_j is p_j(d_j).
++//   3. timing of one 262,144-entry row: ncx_sample against ncx_sample_dist (critique A7: the host partial_sort is the cost).
++// usage: ncx_sample_test [windows [seed [case]]]   (default 1000000 windows, seed 0, every case; case 0..3 runs that acceptance case only)
++#include "ncx_sample.hpp"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <string>
++#include <vector>
++
++static int g_fail = 0, g_pass = 0;
++static uint64_t g_seed = 0;  // argv[2]: another seed offset for every stream
++#define CHECK(c)                                                                         \
++    do {                                                                                 \
++        if (c) ++g_pass;                                                                 \
++        else { ++g_fail; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } \
++    } while (0)
++
++// a logits row: `nv` entries of background noise far below `n_top` candidates spread over `spread` nats, plus optional NaN / -inf
++static std::vector<float> make_row(uint64_t seed, size_t nv, int n_top, float spread, bool specials = false) {
++    std::mt19937_64 r(seed);
++    std::normal_distribution<float> nd(-12.f, 1.5f);
++    std::uniform_real_distribution<float> ud(0.f, spread);
++    std::vector<float> lg(nv);
++    for (auto& v : lg) v = nd(r);
++    for (int i = 0; i < n_top; ++i) lg[(size_t)(r() % nv)] = ud(r);
++    if (specials) {
++        lg[(size_t)(r() % nv)] = NAN;
++        lg[(size_t)(r() % nv)] = -INFINITY;
++    }
++    return lg;
++}
++
++// chi-square goodness of fit of `obs` against the probabilities `p` (bins with an expected count < 5 are pooled); p-value by the
++// Wilson-Hilferty normal approximation
++static double chi2_p(const std::map<int, long long>& obs, const std::map<int, double>& p, long long n, double* stat_out = nullptr, int* df_out = nullptr) {
++    double stat = 0, pool_e = 0, pool_o = 0;
++    int bins = 0;
++    long long seen = 0;
++    for (const auto& kv : p) {
++        const double e = kv.second * (double)n;
++        auto it = obs.find(kv.first);
++        const double o = it == obs.end() ? 0.0 : (double)it->second;
++        seen += (long long)o;
++        if (e < 5.0) { pool_e += e; pool_o += o; continue; }
++        stat += (o - e) * (o - e) / e;
++        ++bins;
++    }
++    pool_o += (double)(n - seen);  // draws outside the support (must be none) land in the pool
++    if (pool_e >= 5.0) { stat += (pool_o - pool_e) * (pool_o - pool_e) / pool_e; ++bins; }
++    else if (pool_o > pool_e + 5.0 * std::sqrt(pool_e + 1.0) + 5.0) stat += 1e9;  // mass where there should be (almost) none
++    const int df = std::max(1, bins - 1);
++    if (stat_out) *stat_out = stat;
++    if (df_out) *df_out = df;
++    const double k = df;
++    const double z = (std::cbrt(stat / k) - (1.0 - 2.0 / (9.0 * k))) / std::sqrt(2.0 / (9.0 * k));
++    return 0.5 * std::erfc(z / std::sqrt(2.0));
++}
++
++static std::map<int, double> normalised(const NcxSampleDist& d) {
++    std::map<int, double> m;
++    for (size_t i = 0; i < d.ids.size(); ++i) m[d.ids[i]] += d.w[i] / d.tot;
++    return m;
++}
++
++// 1. the fast path agrees with ncx_sample's steps
++static void test_dist_paths() {
++    const size_t nv = 262144;
++    int fast_n = 0;
++    for (int t = 0; t < 24; ++t) {
++        NcxSampleCfg sc;
++        sc.temp = (t % 4 == 0) ? 0.6f : (t % 4 == 1 ? 1.0f : (t % 4 == 2 ? 1.5f : 0.15f));
++        sc.min_p = (t % 3 == 0) ? 0.05f : 0.005f;
++        if (t == 20) sc.top_k = 5;     // support larger than top_k: exact path
++        if (t == 21) sc.top_k = 400;   // top_k above the support: fast path
++        if (t == 22) sc.min_p = 0.f;   // no min_p: the top 512
++        if (t == 23) sc.top_p = 0.9f;  // top_p: exact path
++        const std::vector<float> lg = make_row(1000 + (uint64_t)t, nv, t == 5 ? 900 : 40, t == 5 ? 1.f : 6.f, t % 5 == 1);
++        NcxSampleDist a, b;
++        bool fast = false, fast_b = true;
++        ncx_sample_dist(lg.data(), nv, sc, a, true, &fast);
++        ncx_sample_dist(lg.data(), nv, sc, b, false, &fast_b);
++        fast_n += fast;
++        CHECK(!fast_b);
++        CHECK(!a.ids.empty() && a.ids.size() == b.ids.size());
++        const std::map<int, double> ma = normalised(a), mb = normalised(b);
++        bool same = ma.size() == mb.size();
++        for (const auto& kv : mb) {
++            auto it = ma.find(kv.first);
++            if (it == ma.end() || std::fabs(it->second - kv.second) > 1e-12) same = false;
++        }
++        CHECK(same);
++        if (t == 20) CHECK(!fast && a.ids.size() == 5);
++        if (t == 21) CHECK(fast);
++        if (t == 22) CHECK(!fast && a.ids.size() == 512);
++        if (t == 23) CHECK(!fast);
++        if (t == 5) CHECK(!fast);  // 900 candidates within the min_p band: more than the top 512
++    }
++    CHECK(fast_n >= 16);
++    std::printf("dist paths: %d of 24 rows on the fast path, all equal to the exact path\n", fast_n);
++}
++
++// ncx_sample's own draws fit ncx_sample_dist
++static void test_ncx_sample_fits(long long n) {
++    const size_t nv = 1024;
++    for (int t = 0; t < 2; ++t) {
++        NcxSampleCfg sc;
++        sc.temp = t == 0 ? 1.0f : 0.8f;
++        sc.min_p = 0.005f;
++        sc.top_p = t == 0 ? 1.0f : 0.92f;
++        const std::vector<float> lg = make_row(77 + (uint64_t)t, nv, 30, 5.f);
++        NcxSampleDist d;
++        ncx_sample_dist(lg.data(), nv, sc, d);
++        std::mt19937_64 rng(5 + (uint64_t)t);
++        std::map<int, long long> obs;
++        for (long long i = 0; i < n; ++i) ++obs[ncx_sample(lg, sc.temp, sc.top_p, sc.min_p, sc.top_k, rng)];
++        double st = 0;
++        int df = 0;
++        const double pv = chi2_p(obs, normalised(d), n, &st, &df);
++        std::printf("ncx_sample vs ncx_sample_dist (T=%.1f top_p=%.2f): chi2 %.1f df %d p=%.3f (%lld draws)\n", sc.temp, sc.top_p, st, df, pv, n);
++        CHECK(pv > 0.01);
++    }
++}
++
++// 2. ncx_spec_accept: the emitted token at each depth is ncx_sample's p_j
++static void test_accept(long long n, int case_no, NcxSampleCfg sc, size_t nv, bool reject_last) {
++    const int K = 4;
++    std::vector<std::vector<float>> rows;
++    for (int j = 0; j <= K; ++j) {
++        rows.push_back(make_row(4242 + 17 * (uint64_t)case_no + (uint64_t)j, nv, 12 + 6 * j, 4.f + j));
++        auto& r = rows.back();  // a confident row (like most decode steps): the top id 2.5 nats above the rest
++        const size_t top = (size_t)(std::max_element(r.begin(), r.end(), [](float a, float b) { return std::isnan(a) || (!std::isnan(b) && a < b); }) - r.begin());
++        r[top] += 2.5f;
++    }
++    std::vector<NcxSampleDist> pd((size_t)K + 1);
++    for (int j = 0; j <= K; ++j) ncx_sample_dist(rows[(size_t)j].data(), nv, sc, pd[(size_t)j], false);
++    // drafts: the most likely id of rows 0 and 1, the second most likely of row 2, then for row 3 either an id outside its
++    // support (never accepted: the bonus row 4 is never reached) or its most likely id (the bonus path)
++    int drafts[K];
++    drafts[0] = pd[0].ids[0];
++    drafts[1] = pd[1].ids[0];
++    drafts[2] = pd[2].ids[std::min<size_t>(1, pd[2].ids.size() - 1)];
++    drafts[3] = reject_last ? -1 : pd[3].ids[0];
++    for (int id = 0; id < (int)nv && drafts[3] < 0; ++id) if (pd[3].weight_of(id) == 0.0) drafts[3] = id;
++    std::vector<std::map<int, long long>> obs((size_t)K + 1);
++    std::vector<long long> reach((size_t)K + 1, 0), acc((size_t)K, 0);
++    std::mt19937_64 rng(99 + (uint64_t)case_no + g_seed * 1000003ull);
++    NcxSampleDist scratch;
++    int out[K + 1];
++    auto row_at = [&](int j) { return rows[(size_t)j].data(); };
++    for (long long i = 0; i < n; ++i) {
++        const int na = ncx_spec_accept(row_at, nv, drafts, K, sc, rng, out, scratch);
++        for (int j = 0; j <= na; ++j) {
++            ++reach[(size_t)j];
++            ++obs[(size_t)j][out[j]];
++            if (j < na) ++acc[(size_t)j];
++        }
++    }
++    for (int j = 0; j <= K; ++j) {
++        if (reach[(size_t)j] < 1000) { std::printf("  case %d%s depth %d: reached %lld times (skipped)\n", case_no, reject_last ? "r" : "a", j, reach[(size_t)j]); continue; }
++        double st = 0;
++        int df = 0;
++        const double pv = chi2_p(obs[(size_t)j], normalised(pd[(size_t)j]), reach[(size_t)j], &st, &df);
++        std::printf("  case %d%s depth %d: %lld reached, chi2 %.1f df %d p=%.3f", case_no, reject_last ? "r" : "a", j, reach[(size_t)j], st, df, pv);
++        CHECK(pv > 0.01);
++        if (j < K) {
++            const double pj = pd[(size_t)j].weight_of(drafts[j]) / pd[(size_t)j].tot;
++            const double rate = (double)acc[(size_t)j] / (double)reach[(size_t)j];
++            const double se = std::sqrt(std::max(pj * (1 - pj), 1e-12) / (double)reach[(size_t)j]);
++            std::printf(", accept %.4f vs p(d)=%.4f", rate, pj);
++            CHECK(std::fabs(rate - pj) <= 5 * se + 1e-9);
++        }
++        std::printf("\n");
++    }
++    if (reject_last) CHECK(acc[3] == 0 && reach[4] == 0);  // a draft outside the support is never accepted
++    else CHECK(reach[4] >= std::min(1000LL, n / 200));  // the bonus path was taken
++}
++
++static void timing() {
++    const size_t nv = 262144;
++    const std::vector<float> lg = make_row(31337, nv, 40, 6.f);
++    NcxSampleCfg sc;
++    std::mt19937_64 rng(1);
++    const int N = 200;
++    long long sink = 0;
++    auto t0 = std::chrono::steady_clock::now();
++    for (int i = 0; i < N; ++i) sink += ncx_sample(lg, sc.temp, sc.top_p, sc.min_p, sc.top_k, rng);
++    auto t1 = std::chrono::steady_clock::now();
++    NcxSampleDist d;
++    for (int i = 0; i < N; ++i) { ncx_sample_dist(lg.data(), nv, sc, d); sink += ncx_sample_draw(d, -1, rng); }
++    auto t2 = std::chrono::steady_clock::now();
++    for (int i = 0; i < N; ++i) { ncx_sample_dist(lg.data(), nv, sc, d, false); sink += ncx_sample_draw(d, -1, rng); }
++    auto t3 = std::chrono::steady_clock::now();
++    auto us = [&](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
++        return std::chrono::duration<double, std::micro>(b - a).count() / N;
++    };
++    std::printf("timing (262144 entries, T=1 min_p=0.005): ncx_sample %.0f us, ncx_sample_dist fast %.0f us, exact %.0f us per row (%lld)\n",
++                us(t0, t1), us(t1, t2), us(t2, t3), sink % 7);
++}
++
++int main(int argc, char** argv) {
++    const long long n = argc > 1 ? std::atoll(argv[1]) : 1000000;
++    g_seed = argc > 2 ? (uint64_t)std::atoll(argv[2]) : 0;
++    const int only = argc > 3 ? std::atoi(argv[3]) : -1;
++    if (only < 0) {
++        test_dist_paths();
++        test_ncx_sample_fits(std::max(20000LL, n / 5));
++    }
++    NcxSampleCfg c0;                       // the card: T=1, min_p 0.005 (fast path)
++    NcxSampleCfg c1; c1.temp = 0.7f;       // a cooler request
++    NcxSampleCfg c2; c2.top_p = 0.9f;      // top_p: the exact path
++    NcxSampleCfg c3; c3.temp = 1.3f; c3.top_k = 20; c3.min_p = 0.f;
++    std::printf("spec accept, card sampling (T=1 min_p=0.005), %lld windows:\n", n);
++    if (only < 0 || only == 0) test_accept(n, 0, c0, 4096, true);
++    if (only < 0 || only == 0) test_accept(n, 0, c0, 4096, false);
++    std::printf("spec accept, T=0.7:\n");
++    if (only < 0 || only == 1) test_accept(n, 1, c1, 4096, true);
++    if (only < 0 || only == 1) test_accept(n, 1, c1, 4096, false);
++    std::printf("spec accept, top_p=0.9 (exact path):\n");
++    if (only < 0 || only == 2) test_accept(n, 2, c2, 1024, true);
++    if (only < 0 || only == 2) test_accept(n, 2, c2, 1024, false);
++    std::printf("spec accept, T=1.3 top_k=20 min_p=0:\n");
++    if (only < 0 || only == 3) test_accept(n, 3, c3, 1024, true);
++    if (only < 0 || only == 3) test_accept(n, 3, c3, 1024, false);
++    if (only < 0) timing();
++    std::printf("%s: %d passed, %d failed\n", g_fail ? "FAILED" : "OK", g_pass, g_fail);
++    return g_fail ? 1 : 0;
++}
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index b9520ee11..0424494b0 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -278,34 +278,7 @@ static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt&
+     return h2d_bytes;
+ }
+ 
+-// host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
+-static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+-    const int NC = 512;
+-    auto safe_lg = [&](int id) -> float {
+-        const float v = lg[(size_t)id];
+-        return std::isfinite(v) ? v : -1e30f;
+-    };
+-    std::vector<int> idx(lg.size());
+-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
+-    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
+-    int n = NC;
+-    if (top_k > 0) n = std::min(n, top_k);
+-    std::vector<double> p((size_t)n);
+-    const double mx = safe_lg(idx[0]);
+-    double sum = 0;
+-    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((safe_lg(idx[(size_t)i]) - mx) / temp); sum += p[(size_t)i]; }
+-    if (!(sum > 0.0) || !std::isfinite(sum)) return idx[0];
+-    for (auto& v : p) v /= sum;
+-    int keep = n;
+-    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
+-    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
+-    double tot = 0;
+-    for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
+-    if (!(tot > 0.0) || !std::isfinite(tot)) return idx[0];
+-    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
+-    for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return idx[(size_t)i]; }
+-    return idx[0];
+-}
++// ncx_sample (the host sampler) lives in ncx_sample.hpp, next to the exact speculative sampling built on it (--spec-sampled).
+ 
+ static std::string ncx_pct_decode(const std::string& s) {
+     std::string o;
+@@ -366,6 +339,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+     // end to end about the same); a following turn then resumes 2 tokens short of the previous prompt instead of at its last 4096 multiple.
+     const bool boundary_turn = !std::getenv("NCX_BOUNDARY_TURN") || std::atoi(std::getenv("NCX_BOUNDARY_TURN")) != 0;
+     const bool prefix_debug = std::getenv("NCX_PREFIX_DEBUG") != nullptr;
++    // MTP upkeep (step 6a, critique A10/C8).  NCX_MTP_IMG=0: image requests run without MTP cells again (their checkpoints then turn MTP
++    // off for the rest of the chat).  NCX_MTP_UPKEEP=0: the plain (sampled) loop no longer writes the MTP cell of each fed token, so its
++    // end-of-generation checkpoint is not MTP-valid again.  NCX_SAMPLE_FAST=1: the plain loop samples through ncx_sample_dist's linear
++    // scan (the same distribution, ~0.15 ms instead of ncx_sample's ~1.4 ms partial_sort per token; unit test ncx_sample_test).
++    const bool mtp_img = !std::getenv("NCX_MTP_IMG") || std::atoi(std::getenv("NCX_MTP_IMG")) != 0;
++    const bool mtp_upkeep = !std::getenv("NCX_MTP_UPKEEP") || std::atoi(std::getenv("NCX_MTP_UPKEEP")) != 0;
++    const bool sample_fast = std::getenv("NCX_SAMPLE_FAST") && std::atoi(std::getenv("NCX_SAMPLE_FAST")) != 0;
+     if (conv_on) {
+         conv_cache_slots = std::max(1, conv_cache_slots);
+         conv_min_tokens = std::max(16, conv_min_tokens);
+@@ -692,6 +672,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         bool from_tier = false;
+         const bool has_img = !image_paths.empty();
+         e.img_active = false;
++        e.img_ids = nullptr;
+         std::vector<uint64_t> req_img_h, req_img_b;
+         if (has_img) {
+             if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
+@@ -869,9 +850,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             e.img_next = 0;
+             has_new_img_tokens = (total_new > 0);
+             e.img_active = has_new_img_tokens;
++            // the placeholders of the tail [chosen_pc, n) take the rows in order: the MTP cells look theirs up by position (img_row_at)
++            e.img_ids = ids.data();
++            e.img_ids_lo = (int)chosen_pc;
++            e.img_ids_hi = (int)ids.size();
+         }
+         const double t0 = now_s();
+-        bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
++        // the MTP cells are kept in step through this request (image requests too: mtp_kv_only reads the image rows by index)
++        bool mtp_live = e.mtp.loaded && g_serve_spec && (mtp_img || !has_new_img_tokens);
+         bool have_prev = false;
+         if (use_parked) {
+             best_parked->used = ++park_clock;
+@@ -1012,6 +998,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             if (stop_req()) { stopped = true; break; }
+         }
+         const double pp_ms = (now_s() - t0) * 1000.0;
++        // every image row is in the KV now (img_next == img_count): decode embeds plain tokens
++        e.img_active = false;
++        e.img_ids = nullptr;
+         if (stopped) {
+             if (e.pp_on) e.pp_end();
+             live.resize((size_t)o);
+@@ -1035,9 +1024,19 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             continue;
+         }
+         // ---- decode ----
++        NcxSampleCfg scfg;
++        scfg.temp = temp;
++        scfg.top_p = top_p;
++        scfg.min_p = min_p;
++        scfg.top_k = top_k;
++        NcxSampleDist sdist;
+         auto pick = [&]() -> int {
+             if (temp <= 0.f) return e.argmax_row0();
+             CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
++            if (sample_fast) {
++                ncx_sample_dist(row.data(), row.size(), scfg, sdist);
++                return ncx_sample_draw(sdist, -1, rng);
++            }
+             return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+         };
+         int next = pick();
+@@ -1046,12 +1045,21 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         const double tg0 = now_s();
+         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
+         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
+-        // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
+-        // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
+-        if (temp <= 0.f && g_serve_spec) {
+-            static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
+-            if (!sp) sp = new Spec2(e);
+-            Spec2& S = *sp;
++        // Speculative decode: drafts from the client's predicted output, the history and the MTP, verified in one window.
++        // Lossless: greedy, the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs);
++        // sampled (--spec-sampled 1), every token has the distribution of a plain sampled step (ncx_sample.hpp), from the same seed's
++        // stream but not the same draws.
++        const bool spec_sampled = temp > 0.f && g_spec_sampled;
++        if (g_serve_spec && (temp <= 0.f || spec_sampled)) {
++            // costs and acceptance estimates carry over from request to request; sampled requests have their own (their acceptance is
++            // the target probability of the draft, far below the greedy match rate)
++            static Spec2* sp = nullptr;
++            static Spec2* sp_sampled = nullptr;
++            Spec2*& spr = spec_sampled ? sp_sampled : sp;
++            if (!spr) spr = new Spec2(e, spec_sampled);
++            Spec2& S = *spr;
++            S.sc = scfg;
++            S.rng = &rng;
+             S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
+             S.cfg.rho0 = e.acfg.spec_rho0;
+             S.cfg.max_t = e.acfg.spec_max_t;
+@@ -1094,7 +1102,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             }
+             e.cpu_experts_on = cpu_prev;
+             if (e.mtp.anchor_ready) { --e.mtp.mpos; e.mtp.anchor_ready = false; }
+-            if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
++            if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d%s\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos,
++                                                            spec_sampled ? " (sampled)" : "");
++            if (spec_sampled)
++                std::fprintf(stderr, "[ncx] spec sampled: %llu cycles (%llu plain), acceptance %.1f ms in %.0f ms of decode\n", (unsigned long long)S.st.cycles,
++                             (unsigned long long)S.st.plain, S.st.t_accept * 1000.0, (now_s() - tg0) * 1000.0);
+             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
+             look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
+             mtp_drafted = S.st.drafted[2]; mtp_accepted = S.st.accepted[2];
+@@ -1111,7 +1123,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             ++gen_cnt;
+             if (next == 2) { finish = "stop"; break; }
+             if (gen_cnt >= max_new || e.pos + 1 >= e.max_ctx) { finish = "length"; break; }
++            // step 6a (critique A10): the MTP cell of the fed token (it, with the hidden of the token before it), as spec2_cycle keeps
++            // them, so the end-of-generation checkpoint stays MTP-valid (mpos == pos - 1) and a following greedy turn drafts again
++            if (mtp_live && mtp_upkeep) mtp_kv_only(e, &next, e.mtp.h_prev, 1);
+             e.forward(&next, 1);
++            if (mtp_live && mtp_upkeep) CK(cudaMemcpyAsync(e.mtp.h_prev, e.d_final_h, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+             live.push_back(next);
+             e.logits(0, 1);
+             next = pick();
+@@ -1123,7 +1139,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, mtp_accepted, mtp_drafted, reused,
+                     (unsigned long long)(e.tier.hits - h0), (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0), pred_drafted, pred_accepted);
+         if (mtp_drafted || mtp_used)
+-            std::fprintf(stderr, "[ncx] MTP_STATS used=%llu accepted=%llu drafted=%llu cycles=%llu emitted=%llu\n",
++            std::fprintf(stderr, "[ncx] MTP_STATS%s used=%llu accepted=%llu drafted=%llu cycles=%llu emitted=%llu\n", spec_sampled && g_serve_spec ? " sampled" : "",
+                          mtp_used, mtp_accepted, mtp_drafted, mtp_cycles, mtp_emitted);
+         if (look_drafted || pred_drafted)
+             std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
+diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+index 1284abfe0..62675eab9 100644
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -16,6 +16,11 @@
+ 
+ // Milestone 4: compact verify-input buffers + single-launch 2D-grid gdp_commit descriptors (zero ssm_hist, saves ~142-217 MiB VRAM!)
+ static int g_serve_spec = 0;  // `ncx serve`: speculative decode of greedy requests (--spec 0|1, default auto)
++// `ncx serve --spec-sampled 1` (default): sampled requests (temperature > 0) are decoded speculatively too, with the exact acceptance
++// of ncx_sample.hpp (critique A7/C7); 0: they take the plain loop.  Needs --spec on.  Measured on the RTX 5090 (Ultra + DMTP5, card
++// sampling T=1 min_p 0.005, 512 tokens, bench_strata chat/code/de/long4k medians): 169/197/155/183 tok/s against 106/101/109/102 in
++// the plain loop (118/112/122/116 with its sampler on the same linear scan, NCX_SAMPLE_FAST=1).
++static int g_spec_sampled = 1;
+ static void gdp_hist_setup(Engine& e) {
+     Engine::Mtp& m = e.mtp;
+     if (m.d_gdp_commit) return;
+@@ -239,10 +244,23 @@ struct Spec2 {
+         uint64_t cycles = 0, emitted = 0;
+         uint64_t used[3] = {0, 0, 0}, drafted[3] = {0, 0, 0}, accepted[3] = {0, 0, 0};
+         uint64_t plain = 0, look_try = 0, look_found = 0, look_minlen = 0, look_Lsum = 0;
+-        double t_draft = 0, t_verify = 0;
++        double t_draft = 0, t_verify = 0, t_accept = 0;
+     } st;
++    // Sampled verify (--spec-sampled; a Spec2 of its own, so its costs and acceptance bins never mix with the greedy ones): the request's
++    // sampling and seeded stream; the window's logits rows come to the host one at a time, only as far as the acceptance reads them.
++    bool sampled = false;
++    NcxSampleCfg sc;
++    std::mt19937_64* rng = nullptr;
++    NcxSampleDist dist;
++    float* h_rows = nullptr;  // pinned [8, VOCAB]
+ 
+-    explicit Spec2(Engine& eng) : e(eng) {
++    explicit Spec2(Engine& eng, bool sampled_ = false) : e(eng), sampled(sampled_) {
++        if (sampled && cudaMallocHost((void**)&h_rows, (size_t)8 * VOCAB * sizeof(float)) != cudaSuccess) {
++            h_rows = nullptr;  // pageable fallback (slower copies, same result)
++            static std::vector<float> pageable;
++            pageable.resize((size_t)8 * VOCAB);
++            h_rows = pageable.data();
++        }
+         cfg.mtp_gate = e.acfg.spec_gate;  // per-class policy (ncx_arch.hpp); the env overrides below win
+         cfg.rho0 = e.acfg.spec_rho0;
+         cfg.max_t = e.acfg.spec_max_t;
+@@ -425,7 +443,10 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bo
+     const int cap = std::max(1, m.scratch_rows);
+     for (int off = 0; off < N; off += cap) {
+         const int n = std::min(cap, N - off);
+-        e.embed_rows(tok + off, n);
++        // cell c holds (token c + 1, hidden c), so tok[off] sits at position mpos + 1.  In an image request its [IMG] placeholders take the
++        // trunk's image rows by index (Engine::img_row_at): the trunk's own embed_rows consumes img_next, which must not move here
++        // (critique C8; before, image requests ran without MTP cells and their checkpoints turned MTP off for the rest of the chat).
++        e.embed_rows(tok + off, n, e.img_row_at(m.mpos + 1));
+         nc_rmsnorm_bf16(e.d_emb, m.norm_e, m.pe, n, H, EPS, e.st);
+         nc_rmsnorm_bf16(hidden + (size_t)off * H, m.norm_h, m.ph, n, H, EPS, e.st);
+         e.qlin(m.lin_e, m.pe, n, m.u0_e);
+@@ -660,13 +681,27 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+     if (K == 0) {
+         e.forward(vt.data(), 1);
+         e.logits(0, 1);
+-        am[0] = e.argmax_row0();
++        if (!S.sampled) am[0] = e.argmax_row0();
+     } else {
+         e.record_hist = true;
+         e.forward(vt.data(), K + 1);
+         e.record_hist = false;
+         e.logits(0, K + 1);
+-        e.argmax_rows(K + 1, am);
++        if (!S.sampled) e.argmax_rows(K + 1, am);
++    }
++    if (S.sampled) {
++        // exact speculative sampling (ncx_sample.hpp): am[j] = chain[j] for the accepted drafts, then the residual / bonus sample, so
++        // the greedy bookkeeping below (n_acc = the matching prefix, the bonus = am[n_acc]) holds unchanged.  A row is copied only when
++        // the acceptance reaches it (a reject at row 0 copies 1 MiB, not K + 1).
++        const double ta0 = now_s();
++        auto row_at = [&](int j) -> const float* {
++            float* h = S.h_rows + (size_t)j * VOCAB;
++            CK(cudaMemcpyAsync(h, e.d_logits + (size_t)j * VOCAB, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost, e.st));
++            CK(cudaStreamSynchronize(e.st));
++            return h;
++        };
++        (void)ncx_spec_accept(row_at, (size_t)VOCAB, chain.data(), K, S.sc, *S.rng, am, S.dist);
++        S.st.t_accept += now_s() - ta0;
+     }
+     int n_acc = 0;
+     while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
+-- 
+2.42.0.windows.2
+

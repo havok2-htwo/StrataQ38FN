@@ -11,7 +11,12 @@ the engine log's conversation-cache lines of that request (parked/restored N tok
               --sibling-effort, its [MODEL_SETTINGS] block differs) (step 4: boundary checkpoints)
   regenerate  a 2-turn chat, then the identical last request again (a regenerate), then a sibling of turn 2 (the last
               user message edited)
-  image       turn 1 with a generated PNG picture, turn 2 text only, turn 3 text only (MTP after a picture turn, step 6a)
+  image       turn 1 with a generated PNG picture (--image-size, default 512x384), turn 2 text only, turn 3 text only
+              (MTP after a picture turn, step 6a; with --sizes 200 the first turn's TTFT is mostly the picture encoder)
+  delta       STRATA_DELTA=1 in the server: an image chat (as in image) whose turns 2.. are sent as {"strata_delta": {"base":
+              <last strata_snapshot id>, "keep": k}} with only the new messages; then the last turn again in full (same
+              prompt_tokens and, greedy, the same answer as the delta turn: the server joined the same history), then one
+              delta on an unknown base (must answer 409 strata_delta_base_unknown)
   restart     a chat of --turns turns, the server restarted with --config (Stop-All + _run-strata-236.cmd), then one more turn
               (step 3: the SSD tier / warm start must give the prefix back)
   tier        step 3, the SSD tier (run with a 1-slot RAM cache and engine env NCX_PARK_SUPERSEDE_TAIL=0, see strata-nemochonk-tier.json):
@@ -35,6 +40,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import zlib
 from pathlib import Path
@@ -114,9 +120,10 @@ class Client:
         self.url, self.key, self.log = url, key, log
         self.max_tokens, self.temperature, self.effort = max_tokens, temperature, effort
 
-    def chat(self, messages, tools=None, effort=None):
+    def chat(self, messages, tools=None, effort=None, extra=None):
         body = {"model": "strata", "messages": messages, "max_tokens": self.max_tokens, "stream": True,
                 "stream_options": {"include_usage": True}, "temperature": self.temperature}
+        body.update(extra or {})                        # e.g. strata_delta
         effort = self.effort if effort is None else effort
         if effort:
             body["reasoning_effort"] = effort
@@ -127,7 +134,7 @@ class Client:
         self.log.new()                                  # skip what came before this request
         t0 = time.perf_counter()
         first = last = None
-        n_chunks, text, usage = 0, [], None
+        n_chunks, text, usage, snapshot = 0, [], None, None
         with urllib.request.urlopen(req, timeout=1800) as r:
             for raw in r:
                 line = raw.decode("utf-8", "replace").strip()
@@ -139,6 +146,8 @@ class Client:
                 obj = json.loads(data)
                 if obj.get("usage"):
                     usage = obj["usage"]
+                if obj.get("strata_snapshot"):           # STRATA_DELTA=1: the id a later delta request may name as its base
+                    snapshot = obj["strata_snapshot"]
                 for ch in obj.get("choices") or []:
                     piece = (ch.get("delta") or {}).get("content") or ""
                     if piece or (ch.get("delta") or {}).get("reasoning_content"):
@@ -184,6 +193,8 @@ class Client:
             if m:
                 rec.setdefault("tier", []).append(m.group(1)[:200])
         rec["cache"] = cache
+        if snapshot:
+            rec["snapshot"] = snapshot
         rec["free_ram_mib"], rec["free_commit_mib"] = free_ram_mib()
         rec["text"] = "".join(text)
         return "".join(text), rec
@@ -223,6 +234,7 @@ class Conv:
         self.image = image
         self.history = []                               # (next user message, previous assistant answer) pairs
         self.turn = 0
+        self.last_msgs, self.last_snapshot = None, None
 
     def messages(self):
         user0 = self.first
@@ -234,9 +246,15 @@ class Conv:
             msgs += [{"role": "assistant", "content": a}, {"role": "user", "content": q}]
         return msgs
 
-    def step(self, cl, results, label, scenario):
+    def step(self, cl, results, label, scenario, delta=None):
         msgs = self.messages()
-        text, rec = cl.chat(msgs, tools=self.tools, effort=self.effort)
+        if delta:                                       # (snapshot id, k): send only messages[k:], the server joins the rest
+            text, rec = cl.chat(msgs[delta[1]:], tools=self.tools, effort=self.effort,
+                                extra={"strata_delta": {"base": delta[0], "keep": delta[1]}})
+            rec["delta_sent"] = len(msgs) - delta[1]
+        else:
+            text, rec = cl.chat(msgs, tools=self.tools, effort=self.effort)
+        self.last_msgs, self.last_snapshot = msgs, rec.get("snapshot")
         self.turn += 1
         rec.update({"label": label, "scenario": scenario, "conv": self.name, "turn": self.turn, "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "head": text[:80]})
@@ -282,6 +300,7 @@ def purge_file_cache(folder):
 
 def restart_server(config):
     """Stop-All, kill leftovers, start the runner with `config` in the background and wait for 'ready:'."""
+    config = Path(config).resolve()                     # the runner cds into Strata-236\terminal: a relative path is lost there
     subprocess.run(["cmd", "/c", str(ROOT / "Stop-All.bat"), "quiet"], check=False)
     subprocess.run(["powershell", "-NoProfile", "-Command",
                     "Get-Process strata-nemochonk* -ErrorAction SilentlyContinue | Stop-Process -Force"], check=False)
@@ -301,7 +320,7 @@ def restart_server(config):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("scenario", choices=["alternate", "siblings", "regenerate", "image", "restart", "tier"])
+    ap.add_argument("scenario", choices=["alternate", "siblings", "regenerate", "image", "delta", "restart", "tier"])
     ap.add_argument("--config", default=str(DEFAULT_CONFIG), help="run config (its 'log' is the engine log; restart uses it)")
     ap.add_argument("--url", default="http://127.0.0.1:8080")
     ap.add_argument("--label", default="")
@@ -315,6 +334,7 @@ def main():
     ap.add_argument("--no-save", action="store_true")
     ap.add_argument("--restart", action="store_true", help="tier: restart the server and send X a third time")
     ap.add_argument("--purge", action="store_true", help="tier: drop the tier files from the file cache before a disk read")
+    ap.add_argument("--image-size", default="512x384", help="image/delta: picture size WxH")
     a = ap.parse_args()
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
     key = (ROOT / "api_key.txt").read_text(encoding="utf-8").strip()
@@ -348,9 +368,37 @@ def main():
         c.history[-1] = (q.replace("briefly", "in one short line"), ans)
         c.step(cl, res, label + "-edit", a.scenario)
     elif a.scenario == "image":
-        c = Conv("A", sizes[0], image=png_rgb(512, 384, 7))
+        iw, ih = (int(x) for x in a.image_size.lower().split("x"))
+        c = Conv("A", sizes[0], image=png_rgb(iw, ih, 7))
         for _ in range(max(3, a.turns)):
             c.step(cl, res, label, a.scenario)
+    elif a.scenario == "delta":
+        iw, ih = (int(x) for x in a.image_size.lower().split("x"))
+        c = Conv("A", sizes[0], image=png_rgb(iw, ih, 11))
+        c.step(cl, res, label, a.scenario)
+        for _ in range(max(2, a.turns) - 1):
+            if not c.last_snapshot:
+                raise SystemExit("no strata_snapshot in the reply: is STRATA_DELTA=1 set for the server?")
+            c.step(cl, res, label + "-delta", a.scenario, delta=(c.last_snapshot["id"], len(c.last_msgs)))
+        d_rec = res[-1]
+        c.history.pop()                                 # the last turn again, now sent in full
+        c.turn -= 1
+        c.step(cl, res, label + "-full", a.scenario)
+        same = res[-1]["text"] == d_rec["text"] and res[-1]["prompt_tokens"] == d_rec["prompt_tokens"]
+        res[-1]["same_as_delta"] = same
+        print(f"  full resend of the last delta turn: prompt {res[-1]['prompt_tokens']} vs {d_rec['prompt_tokens']}, "
+              f"answer identical: {res[-1]['text'] == d_rec['text']}", flush=True)
+        try:
+            cl.chat([{"role": "user", "content": "hello"}], extra={"strata_delta": {"base": "0" * 32, "keep": 1}})
+            print("  unknown base: NOT refused (expected 409)", flush=True)
+            bad = None
+        except urllib.error.HTTPError as ex:
+            bad = ex.code
+            body = ex.read().decode("utf-8", "replace")[:200]
+            print(f"  unknown base: HTTP {bad} {body}", flush=True)
+        res.append({"label": label + "-unknown-base", "scenario": a.scenario, "conv": "-", "turn": 0, "http_status": bad,
+                    "prompt_tokens": None, "cached_tokens": None, "ttft_s": 0.0, "decode_tps": None, "cache": [],
+                    "free_ram_mib": None, "free_commit_mib": None, "ts": time.strftime("%Y-%m-%d %H:%M:%S")})
     elif a.scenario == "tier":
         tier_dir = (cfg.get("env") or {}).get("NCX_CONV_TIER_DIR")
         ca, cb, cc, cd = (Conv(n, sizes[0]) for n in "ABCD")

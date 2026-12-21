@@ -1,0 +1,29 @@
+From 3702cff710e00cfecb6ee6f9526cfd21e6c9b12f Mon Sep 17 00:00:00 2001
+From: havok2-htwo <65780686+havok2-htwo@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:42:01 +0100
+Subject: [PATCH 1/7] serve: STRATA_NEMOCHONK_FORCE_GREEDY=1 decodes every
+ NemoChonk request greedy (DMTP-5 drafts)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ terminal/serve/server.py | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index f9af51167..279a6d374 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -1562,6 +1562,10 @@ class StrataEngine:
+             # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): the GEN keys it takes are temperature, top_p, top_k, min_p and seed (+ image=<path> per picture); the model's own sampling
+             # is temperature 1.0, top_p 1.0, min_p 0.005 (the card's contract, applied by model_card_sampling), penalties are refused before this (nemochonk_kind.refuse)
+             keys = ""
++            # StrataQ38FN: STRATA_NEMOCHONK_FORCE_GREEDY=1 decodes every request greedy (no temperature/top_p/top_k/min_p/seed keys), so the
++            # engine's DMTP-5 drafts run (ncx drafts greedy requests only); the request's own sampling is ignored
++            if os.environ.get("STRATA_NEMOCHONK_FORCE_GREEDY", "0") == "1":
++                sampling = {k: v for k, v in sampling.items() if k not in ("temperature", "top_p", "top_k", "min_p", "seed")}
+             t = sampling.get("temperature")
+             if isinstance(t, (int, float)) and float(t) > 0.0:
+                 keys += f" temperature={float(t)!r}"
+-- 
+2.42.0.windows.2
+

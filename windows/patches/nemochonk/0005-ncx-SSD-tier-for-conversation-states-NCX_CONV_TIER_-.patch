@@ -1,0 +1,2256 @@
+From 1b2c966c4442139533bf2c4defd8a2d2331f6280 Mon Sep 17 00:00:00 2001
+From: havok2-htwo <65780686+havok2-htwo@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:13:07 +0100
+Subject: [PATCH 5/7] ncx: SSD tier for conversation states (NCX_CONV_TIER_*):
+ spilled parked conversations, read back as borrow donors
+
+Parked conversations that leave the host-RAM cache are written to one file each
+(<16hex>.ncxconv, own folder NCX_CONV_TIER_DIR) by a host-only writer thread
+(ncx_convtier.cpp, no CUDA); a prompt that starts with one of their checkpoints
+longer than every RAM source by NCX_CONV_TIER_MIN_GAIN reads it back into the
+RAM cache, where it stays parked as a borrow donor.
+
+Ported 228m tier rules: min tokens, day write budget (budget file), disk cap with
+LRU, TTL, cover/regrow instead of rewriting, removal of a conversation's older
+files (strict prefix or earlier turn), in-flight bound, RAM-first restore (hold,
+spill + drain parked entries, release), warm start from the files' headers.
+Fixes over 228m: TTL/LRU from std::filesystem::last_write_time (228m's
+mtime/touch were no-ops on Windows), files of another identity count toward the
+cap and go first / after the TTL, identity without argv/env but with kv_type and
+the vision pack + device; tmp + FlushFileBuffers + MoveFileExW with retries.
+One file per conversation, rewritten whole on regrow (bounded by REGROW_TOKENS
+and the day budget). The RAM gates spill + drain (critique B4); a conversation
+the RAM cache cannot take goes straight to the tier. Structs moved to
+ncx_conv_types.hpp. Unit test ncx_convtier_test (91 checks).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/nemochonk/CMakeLists.txt           |   10 +-
+ engine/src/nemochonk/ncx/ncx_conv_types.hpp   |   70 ++
+ engine/src/nemochonk/ncx/ncx_convtier.cpp     | 1117 +++++++++++++++++
+ engine/src/nemochonk/ncx/ncx_convtier.hpp     |  157 +++
+ .../src/nemochonk/ncx/ncx_convtier_test.cpp   |  412 ++++++
+ engine/src/nemochonk/ncx/ncx_main.cu          |   46 +-
+ engine/src/nemochonk/ncx/ncx_serve.inc        |  230 ++--
+ 7 files changed, 1969 insertions(+), 73 deletions(-)
+ create mode 100644 engine/src/nemochonk/ncx/ncx_conv_types.hpp
+ create mode 100644 engine/src/nemochonk/ncx/ncx_convtier.cpp
+ create mode 100644 engine/src/nemochonk/ncx/ncx_convtier.hpp
+ create mode 100644 engine/src/nemochonk/ncx/ncx_convtier_test.cpp
+
+diff --git a/engine/src/nemochonk/CMakeLists.txt b/engine/src/nemochonk/CMakeLists.txt
+index 89bc5f83b..b703f32e9 100644
+--- a/engine/src/nemochonk/CMakeLists.txt
++++ b/engine/src/nemochonk/CMakeLists.txt
+@@ -216,7 +216,7 @@ add_library(ncx_zstd STATIC
+   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
+ target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
+ target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
+-add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
++add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp ncx/ncx_convtier.cpp)
+ target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
+ target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
+ target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)
+@@ -251,6 +251,14 @@ if(_nc_target_cuda_archs)
+   set_target_properties(ncx_vision_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
+ endif()
+ 
++# ---- ncx SSD conversation tier (host-only C++, ncx_convtier.cpp): unit test, no GPU needed ----
++add_executable(ncx_convtier_test ncx/ncx_convtier_test.cpp ncx/ncx_convtier.cpp)
++target_include_directories(ncx_convtier_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx)
++target_link_libraries(ncx_convtier_test PRIVATE Threads::Threads)
++if(_nc_standalone OR STRATA_BUILD_TESTS)
++  add_test(NAME ncx_convtier COMMAND ncx_convtier_test)
++endif()
++
+ # ---- ncx CPU routed experts (nc-cuda lane): compute VRAM-pool misses in place on the CPU from RAM slabs ----
+ # Baseline TU (pool, scalar kernels, dispatch) + AVX2 / AVX-512 TUs with per-file flags, chosen at runtime.
+ set(_ncx_cpuexp_srcs ncx/ncx_cpu_expert.cpp)
+diff --git a/engine/src/nemochonk/ncx/ncx_conv_types.hpp b/engine/src/nemochonk/ncx/ncx_conv_types.hpp
+new file mode 100644
+index 000000000..5c73b737a
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_conv_types.hpp
+@@ -0,0 +1,70 @@
++// ncx_conv_types.hpp - the host side of a conversation state of `ncx serve`: GDP checkpoints, parked conversations and their
++// picture signatures.  Pure std types (no CUDA), shared by ncx_serve.inc (nvcc) and the SSD tier ncx_convtier.cpp (host C++),
++// which owns parked conversations on its writer thread.  Moved out of ncx_serve.inc unchanged (step 3 of the conversation-cache port).
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++struct NcxImgSig {
++    uint64_t hash = 0;
++    uint64_t bytes = 0;
++    int n_tokens = 0;
++};
++
++static inline bool ncx_imgs_prefix_match(const std::vector<NcxImgSig>& c_imgs, const std::vector<uint64_t>& req_h, const std::vector<uint64_t>& req_b) {
++    if (c_imgs.size() > req_h.size()) return false;
++    for (size_t i = 0; i < c_imgs.size(); ++i) {
++        if (c_imgs[i].hash != req_h[i] || c_imgs[i].bytes != req_b[i]) return false;
++    }
++    return true;
++}
++
++static inline bool ncx_imgs_match_live(const std::vector<NcxImgSig>& c_imgs, const std::vector<NcxImgSig>& live_imgs) {
++    if (c_imgs.size() > live_imgs.size()) return false;
++    for (size_t i = 0; i < c_imgs.size(); ++i) {
++        if (c_imgs[i].hash != live_imgs[i].hash || c_imgs[i].bytes != live_imgs[i].bytes || c_imgs[i].n_tokens != live_imgs[i].n_tokens) return false;
++    }
++    return true;
++}
++
++static inline size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
++    size_t n = std::min(std::min(a.size(), b.size()), lim), i = 0;
++    while (i < n && a[i] == b[i]) ++i;
++    return i;
++}
++
++struct NcxCkpt {
++    std::vector<int> toks;      // tokens covered by the state (size == pos)
++    std::vector<uint8_t> blob;  // per GDP layer: q_conv, k_conv, v_conv, ssm
++    std::vector<NcxImgSig> imgs;  // complete images whose [IMG] placeholders lie inside toks
++    uint64_t used = 0;
++    // MTP drafter state (sp-draft): its K/V cells are positional like the trunk KV (cell j = token j+1 paired with the hidden of j), so a
++    // checkpoint only needs the hidden of its last token. mtp_ok == the MTP cells cover exactly [0, toks.size()-1) when it was saved.
++    bool mtp_ok = false;
++    std::vector<uint16_t> hprev;
++    // a boundary checkpoint of the shared header (--boundary-ckpts: before [MODEL_SETTINGS] / at the first [INST]): the LRU of
++    // add_ckpt and the restore trim take unpinned checkpoints first, a park keeps the longest pinned one right after its end
++    bool pin = false;
++};
++
++// Opt-in host-RAM conversation parking (--conversation-cache-mib): snapshots all live GDP recurrent checkpoints
++// (NcxCkpt) and the 8 DSA attention KV layers [0, saved_len) + Fast Partial-MTP INT8 ring so switching chats
++// restores any matching checkpoint prefix over PCIe instead of re-prefilling from token 0.
++struct NcxParkedConv {
++    std::vector<int> toks;
++    std::vector<NcxImgSig> imgs;
++    std::vector<NcxCkpt> ckpts;
++    std::vector<uint8_t> dsa_kv;  // per DSA layer: kc [saved_len, kv_rb], vc [saved_len, kv_rb], ikc [saved_len, IDX_HD * 2]
++    std::vector<uint8_t> mtp_ring;  // Fast Partial-MTP bounded INT8 KV ring (kc_i8, vc_i8, ks_f32, vs_f32)
++    int saved_len = 0;
++    int mtp_mpos = 0, mtp_mpos_lo = 0, mtp_ring_max = 0, mtp_w = 0;
++    uint64_t used = 0;
++    size_t total_bytes() const {
++        size_t bytes = dsa_kv.size() + mtp_ring.size() + toks.size() * sizeof(int);
++        for (const auto& c : ckpts) bytes += c.blob.size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
++        return bytes;
++    }
++};
+diff --git a/engine/src/nemochonk/ncx/ncx_convtier.cpp b/engine/src/nemochonk/ncx/ncx_convtier.cpp
+new file mode 100644
+index 000000000..16778da08
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_convtier.cpp
+@@ -0,0 +1,1117 @@
++// ncx_convtier.cpp - SSD tier for `ncx serve` conversation states (see ncx_convtier.hpp).  Host-only C++: no CUDA call here.
++#include "ncx_convtier.hpp"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <filesystem>
++#include <new>
++#include <random>
++#include <system_error>
++
++#if defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#else
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
++namespace fs = std::filesystem;
++
++namespace {
++
++using FClock = fs::file_time_type::clock;
++
++// Times are whole seconds of the file clock: the TTL and the LRU order compare them with std::filesystem::last_write_time,
++// which works on Windows (228m's mtime_s/touch were no-ops there, so its files never expired).  No clock_cast needed.
++int64_t now_s() { return std::chrono::duration_cast<std::chrono::seconds>(FClock::now().time_since_epoch()).count(); }
++int64_t mtime_s(const fs::path& p) {
++    std::error_code ec;
++    const auto t = fs::last_write_time(p, ec);
++    if (ec) return now_s();
++    return std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count();
++}
++void touch(const fs::path& p) {
++    std::error_code ec;
++    fs::last_write_time(p, FClock::now(), ec);
++}
++
++void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
++
++std::string hex16(uint64_t v) {
++    char b[17];
++    std::snprintf(b, sizeof b, "%016llx", (unsigned long long)v);
++    return b;
++}
++bool parse_hex16(const std::string& s, uint64_t& v) {
++    if (s.size() != 16) return false;
++    v = 0;
++    for (char c : s) {
++        const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
++        if (d < 0) return false;
++        v = (v << 4) | (uint64_t)d;
++    }
++    return true;
++}
++
++const char kExt[] = ".ncxconv";
++const char kMagic[8] = {'N', 'C', 'X', 'C', 'O', 'N', 'V', '1'};
++const char kEnd[8] = {'N', 'C', 'X', 'C', 'E', 'N', 'D', '1'};
++constexpr uint32_t kVersion = 1;
++constexpr uint32_t kFlagDigest = 1;  // the trailer holds a digest of the whole payload (NCX_CONV_TIER_VERIFY)
++constexpr uint64_t kSeed = 14695981039346656037ull;
++
++// File layout (one file per conversation, rewritten whole; little endian, the build's own struct layout - the identity pins the build):
++//   FileHead (128 B) | meta: toks i32[n_toks], FileImg[n_imgs], per checkpoint FileCk + own toks i32[len] (only when not a prefix of
++//   toks) + FileImg[n_imgs] | payload: per checkpoint blob + hprev u16[hprev_n], dsa_kv, mtp_ring | FileTail (16 B)
++// The warm-start index reads only the head and the meta (meta_digest covers both); the trailer's end magic and file_bytes catch a
++// short file, the payload digest (VERIFY) a damaged one.
++struct FileHead {
++    char magic[8];
++    uint32_t version;
++    uint32_t head_bytes;
++    uint64_t ident;
++    uint64_t key;
++    int64_t created;
++    uint64_t file_bytes;
++    uint64_t meta_bytes;
++    uint64_t meta_digest;  // over the head (this field 0) and the meta
++    uint32_t flags;
++    int32_t saved_len;
++    int32_t mtp_mpos, mtp_mpos_lo, mtp_ring_max, mtp_w;
++    uint32_t n_toks, n_imgs, n_ckpts, reserved0;
++    uint64_t dsa_kv_bytes;
++    uint64_t mtp_ring_bytes;
++    uint64_t reserved1;
++};
++static_assert(sizeof(FileHead) == 128, "FileHead layout");
++struct FileImg {
++    uint64_t hash, bytes;
++    int32_t n_tokens, reserved;
++};
++static_assert(sizeof(FileImg) == 24, "FileImg layout");
++struct FileCk {
++    uint32_t len, n_imgs, own;
++    uint8_t mtp_ok, pin;
++    uint16_t reserved;
++    uint64_t blob_bytes, hprev_n;
++};
++static_assert(sizeof(FileCk) == 32, "FileCk layout");
++struct FileTail {
++    uint64_t digest;
++    char magic[8];
++};
++static_assert(sizeof(FileTail) == 16, "FileTail layout");
++
++template <class T> void put(std::vector<uint8_t>& out, const T& v) {
++    const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
++    out.insert(out.end(), p, p + sizeof(T));
++}
++void put_bytes(std::vector<uint8_t>& out, const void* p, size_t n) {
++    const uint8_t* b = static_cast<const uint8_t*>(p);
++    out.insert(out.end(), b, b + n);
++}
++void put_imgs(std::vector<uint8_t>& out, const std::vector<NcxImgSig>& imgs) {
++    for (const auto& im : imgs) put(out, FileImg{im.hash, im.bytes, im.n_tokens, 0});
++}
++
++uint64_t payload_bytes(const NcxParkedConv& p) {
++    uint64_t b = p.dsa_kv.size() + p.mtp_ring.size();
++    for (const auto& c : p.ckpts) b += c.blob.size() + c.hprev.size() * 2;
++    return b;
++}
++uint64_t meta_bytes_of(const NcxParkedConv& p) {
++    uint64_t b = p.toks.size() * 4 + p.imgs.size() * sizeof(FileImg);
++    for (const auto& c : p.ckpts) {
++        b += sizeof(FileCk) + c.imgs.size() * sizeof(FileImg);
++        const bool prefix = c.toks.size() <= p.toks.size() && std::equal(c.toks.begin(), c.toks.end(), p.toks.begin());
++        if (!prefix) b += c.toks.size() * 4;
++    }
++    return b;
++}
++uint64_t file_bytes_of(const NcxParkedConv& p) { return sizeof(FileHead) + meta_bytes_of(p) + payload_bytes(p) + sizeof(FileTail); }
++
++// ---- file I/O (Windows: Win32 handles; tmp + FlushFileBuffers + MoveFileExW with retries; critique B3) ----
++struct OutFile {
++#if defined(_WIN32)
++    HANDLE h = INVALID_HANDLE_VALUE;
++    bool open(const fs::path& p) {
++        h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
++        return h != INVALID_HANDLE_VALUE;
++    }
++    bool write(const void* p, size_t n) {
++        const uint8_t* b = static_cast<const uint8_t*>(p);
++        while (n) {
++            const DWORD c = (DWORD)std::min<size_t>(n, (size_t)64 << 20);
++            DWORD w = 0;
++            if (!WriteFile(h, b, c, &w, nullptr) || w != c) return false;
++            b += c;
++            n -= c;
++        }
++        return true;
++    }
++    bool flush() { return FlushFileBuffers(h) != 0; }
++    void close() {
++        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
++        h = INVALID_HANDLE_VALUE;
++    }
++#else
++    std::FILE* f = nullptr;
++    bool open(const fs::path& p) { return (f = std::fopen(p.c_str(), "wb")) != nullptr; }
++    bool write(const void* p, size_t n) { return n == 0 || std::fwrite(p, 1, n, f) == n; }
++    bool flush() { return std::fflush(f) == 0 && ::fsync(fileno(f)) == 0; }
++    void close() {
++        if (f) std::fclose(f);
++        f = nullptr;
++    }
++#endif
++    ~OutFile() { close(); }
++};
++
++struct InFile {
++#if defined(_WIN32)
++    HANDLE h = INVALID_HANDLE_VALUE;
++    bool open(const fs::path& p) {
++        for (int a = 0; a < 8; ++a) {  // a scanner may hold a new file for a moment
++            h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
++                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
++            if (h != INVALID_HANDLE_VALUE) return true;
++            const DWORD err = GetLastError();
++            if (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) return false;
++            sleep_ms(25 * (a + 1));
++        }
++        return false;
++    }
++    uint64_t size() {
++        LARGE_INTEGER s;
++        return GetFileSizeEx(h, &s) ? (uint64_t)s.QuadPart : 0;
++    }
++    bool read(void* p, size_t n) {
++        uint8_t* b = static_cast<uint8_t*>(p);
++        while (n) {
++            const DWORD c = (DWORD)std::min<size_t>(n, (size_t)64 << 20);
++            DWORD r = 0;
++            if (!ReadFile(h, b, c, &r, nullptr) || r != c) return false;
++            b += c;
++            n -= c;
++        }
++        return true;
++    }
++    void close() {
++        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
++        h = INVALID_HANDLE_VALUE;
++    }
++#else
++    std::FILE* f = nullptr;
++    bool open(const fs::path& p) { return (f = std::fopen(p.c_str(), "rb")) != nullptr; }
++    uint64_t size() {
++        const off_t at = ftello(f);
++        if (fseeko(f, 0, SEEK_END) != 0) return 0;
++        const off_t n = ftello(f);
++        fseeko(f, at, SEEK_SET);
++        return n > 0 ? (uint64_t)n : 0;
++    }
++    bool read(void* p, size_t n) { return n == 0 || std::fread(p, 1, n, f) == n; }
++    void close() {
++        if (f) std::fclose(f);
++        f = nullptr;
++    }
++#endif
++    ~InFile() { close(); }
++};
++
++bool publish(const fs::path& tmp, const fs::path& dst, std::string& why) {
++#if defined(_WIN32)
++    for (int a = 0; a < 20; ++a) {
++        if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
++        const DWORD err = GetLastError();
++        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED && err != ERROR_LOCK_VIOLATION) {
++            why = "rename failed (error " + std::to_string((unsigned long)err) + ")";
++            return false;
++        }
++        sleep_ms(25 * (a + 1));
++    }
++    why = "rename failed (the file stayed in use)";
++    return false;
++#else
++    if (std::rename(tmp.c_str(), dst.c_str()) != 0) { why = "rename failed"; return false; }
++    const int d = ::open(dst.parent_path().c_str(), O_RDONLY);
++    if (d >= 0) { (void)::fsync(d); ::close(d); }
++    return true;
++#endif
++}
++
++bool remove_retry(const fs::path& p) {
++    for (int a = 0; a < 8; ++a) {
++        std::error_code ec;
++        fs::remove(p, ec);
++        if (!ec || !fs::exists(p, ec)) return true;
++        sleep_ms(25 * (a + 1));
++    }
++    return false;
++}
++
++bool write_small(const fs::path& dir, const std::string& name, const std::string& text) {
++    const fs::path tmp = dir / ("." + name + ".tmp"), dst = dir / name;
++    {
++        OutFile f;
++        if (!f.open(tmp) || !f.write(text.data(), text.size()) || !f.flush()) { f.close(); remove_retry(tmp); return false; }
++    }
++    std::string why;
++    return publish(tmp, dst, why);
++}
++
++// One file's head + meta (+ the state when `full`).  err: "" ok, else what is wrong; foreign: a sound file of another identity.
++struct Parsed {
++    FileHead head{};
++    std::vector<int> toks;
++    std::vector<NcxImgSig> imgs;
++    struct Ck {
++        FileCk fc{};
++        std::vector<int> own;
++        std::vector<NcxImgSig> imgs;
++    };
++    std::vector<Ck> cks;
++};
++
++bool get_imgs(const uint8_t*& q, const uint8_t* end, uint32_t n, std::vector<NcxImgSig>& out) {
++    if ((uint64_t)(end - q) < (uint64_t)n * sizeof(FileImg)) return false;
++    out.resize(n);
++    for (uint32_t i = 0; i < n; ++i) {
++        FileImg fi;
++        std::memcpy(&fi, q, sizeof fi);
++        q += sizeof fi;
++        out[i] = NcxImgSig{fi.hash, fi.bytes, fi.n_tokens};
++    }
++    return true;
++}
++
++// reads and checks the head and the meta of an open file; the payload follows at the file position
++bool read_meta(InFile& f, uint64_t file_size, uint64_t ident, Parsed& out, std::string& err, bool& foreign) {
++    foreign = false;
++    if (file_size < sizeof(FileHead) + sizeof(FileTail) || !f.read(&out.head, sizeof out.head)) { err = "short head"; return false; }
++    const FileHead& h = out.head;
++    if (std::memcmp(h.magic, kMagic, 8) != 0 || h.head_bytes != sizeof(FileHead)) { err = "not a conversation file"; return false; }
++    if (h.version != kVersion || h.ident != ident) { err = "another engine identity"; foreign = true; return false; }
++    if (h.file_bytes != file_size) { err = "size " + std::to_string(file_size) + " != " + std::to_string(h.file_bytes); return false; }
++    if (h.meta_bytes > file_size || h.meta_bytes > ((uint64_t)1 << 32)) { err = "bad meta size"; return false; }
++    std::vector<uint8_t> meta((size_t)h.meta_bytes);
++    if (!f.read(meta.data(), meta.size())) { err = "short meta"; return false; }
++    FileHead h0 = h;
++    h0.meta_digest = 0;
++    uint64_t d = NcxConvTier::mix(kSeed, &h0, sizeof h0);
++    d = NcxConvTier::mix(d, meta.data(), meta.size());
++    if (d != h.meta_digest) { err = "meta digest mismatch"; return false; }
++    const uint8_t* q = meta.data();
++    const uint8_t* end = q + meta.size();
++    if (h.saved_len < 0 || h.n_toks != (uint32_t)h.saved_len || (uint64_t)(end - q) < (uint64_t)h.n_toks * 4) { err = "bad toks"; return false; }
++    out.toks.resize(h.n_toks);
++    std::memcpy(out.toks.data(), q, (size_t)h.n_toks * 4);
++    q += (size_t)h.n_toks * 4;
++    if (!get_imgs(q, end, h.n_imgs, out.imgs)) { err = "bad imgs"; return false; }
++    out.cks.resize(h.n_ckpts);
++    uint64_t payload = h.dsa_kv_bytes + h.mtp_ring_bytes;
++    for (auto& c : out.cks) {
++        if ((uint64_t)(end - q) < sizeof(FileCk)) { err = "bad checkpoint"; return false; }
++        std::memcpy(&c.fc, q, sizeof c.fc);
++        q += sizeof c.fc;
++        if (c.fc.len > (uint32_t)h.saved_len && !c.fc.own) { err = "bad checkpoint length"; return false; }
++        if (c.fc.own) {
++            if ((uint64_t)(end - q) < (uint64_t)c.fc.len * 4) { err = "bad checkpoint toks"; return false; }
++            c.own.resize(c.fc.len);
++            std::memcpy(c.own.data(), q, (size_t)c.fc.len * 4);
++            q += (size_t)c.fc.len * 4;
++        }
++        if (!get_imgs(q, end, c.fc.n_imgs, c.imgs)) { err = "bad checkpoint imgs"; return false; }
++        payload += c.fc.blob_bytes + c.fc.hprev_n * 2;
++    }
++    if (q != end) { err = "meta size mismatch"; return false; }
++    if (sizeof(FileHead) + h.meta_bytes + payload + sizeof(FileTail) != file_size) { err = "payload size mismatch"; return false; }
++    return true;
++}
++
++}  // namespace
++
++// ---------------------------------------------------------------- helpers
++
++uint64_t NcxConvTier::mix(uint64_t h, const void* p, size_t n) {
++    // FNV-1a over 64-bit words with an xor-shift (a few GB/s: VERIFY hashes whole files)
++    const uint8_t* b = static_cast<const uint8_t*>(p);
++    size_t i = 0;
++    for (; i + 8 <= n; i += 8) {
++        uint64_t w;
++        std::memcpy(&w, b + i, 8);
++        h = (h ^ w) * 1099511628211ull;
++        h ^= h >> 29;
++    }
++    for (; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
++    return h;
++}
++
++uint64_t NcxConvTier::mix_file(uint64_t h, const std::string& path, bool last_mib) {
++    InFile f;
++    if (path.empty() || !f.open(fs::path(path))) return mix(h, path.data(), path.size());
++    const uint64_t size = f.size();
++    h = mix(h, &size, sizeof size);
++    const size_t mib = (size_t)1 << 20;
++    std::vector<uint8_t> buf((size_t)std::min<uint64_t>(size, mib));
++    if (!buf.empty() && f.read(buf.data(), buf.size())) h = mix(h, buf.data(), buf.size());
++    if (last_mib && size > mib) {
++        f.close();
++        std::FILE* fp = nullptr;
++#if defined(_WIN32)
++        fp = _wfopen(fs::path(path).c_str(), L"rb");
++#else
++        fp = std::fopen(path.c_str(), "rb");
++#endif
++        if (fp) {
++#if defined(_WIN32)
++            _fseeki64(fp, (long long)(size - mib), SEEK_SET);
++#else
++            fseeko(fp, (off_t)(size - mib), SEEK_SET);
++#endif
++            buf.resize(mib);
++            if (std::fread(buf.data(), 1, mib, fp) == mib) h = mix(h, buf.data(), mib);
++            std::fclose(fp);
++        }
++    }
++    return h;
++}
++
++std::string NcxConvTier::self_exe_path() {
++#if defined(_WIN32)
++    wchar_t b[32768];
++    const DWORD n = GetModuleFileNameW(nullptr, b, 32768);
++    if (n == 0 || n >= 32768) return "";
++    return fs::path(std::wstring(b, n)).string();
++#else
++    std::error_code ec;
++    return fs::read_symlink("/proc/self/exe", ec).string();
++#endif
++}
++
++std::string NcxConvTier::day_key() {
++    const std::time_t t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
++    std::tm g{};
++#if defined(_WIN32)
++    gmtime_s(&g, &t);
++#else
++    gmtime_r(&t, &g);
++#endif
++    char b[16];
++    std::strftime(b, sizeof b, "%Y%m%d", &g);
++    return b;
++}
++
++std::string NcxConvTier::path_of(uint64_t key) const { return path_of(hex16(key) + kExt); }
++std::string NcxConvTier::path_of(const std::string& name) const { return (fs::path(cfg_.dir) / name).string(); }
++
++void NcxConvTier::say(const std::string& s) const {
++    if (cfg_.log) cfg_.log(s);
++    else std::fprintf(stderr, "[ncx] conversation tier: %s\n", s.c_str());
++}
++
++// ---------------------------------------------------------------- start / stop
++
++NcxConvTier::~NcxConvTier() {
++    {
++        std::lock_guard<std::mutex> lk(mu_);
++        stop_ = true;
++        paused_ = false;
++    }
++    work_.notify_all();
++    if (writer_.joinable()) writer_.join();  // a file being written is finished (tmp + rename); queued states are dropped
++}
++
++bool NcxConvTier::start(const NcxConvTierCfg& cfg, std::string& error) {
++    error.clear();
++    cfg_ = cfg;
++    if (cfg_.dir.empty()) { error = "no folder"; return false; }
++    std::error_code ec;
++    fs::create_directories(fs::path(cfg_.dir), ec);
++    if (!fs::is_directory(fs::path(cfg_.dir), ec)) { error = "cannot create the folder " + cfg_.dir; return false; }
++    {
++        std::lock_guard<std::mutex> lk(mu_);
++        day_ = day_key();
++        std::FILE* fp = std::fopen(path_of("budget").c_str(), "rb");
++        if (fp) {
++            char d[32] = {0};
++            unsigned long long n = 0;
++            if (std::fscanf(fp, "%31s %llu", d, &n) == 2 && day_ == d) st_.written_today = n;
++            std::fclose(fp);
++        }
++        std::random_device rd;
++        next_key_ = ((uint64_t)rd() << 32) ^ rd() ^ (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
++        scan();
++    }
++    try {
++        writer_ = std::thread([this] { writer_loop(); });
++    } catch (const std::exception& x) {
++        error = std::string("no writer thread: ") + x.what();
++        return false;
++    }
++    started_ = true;
++    return true;
++}
++
++void NcxConvTier::scan() {
++    size_t indexed = 0, temps = 0, corrupt = 0;
++    std::error_code ec;
++    std::vector<std::pair<std::string, std::string>> bad;
++    for (fs::directory_iterator it(fs::path(cfg_.dir), ec), end; !ec && it != end; it.increment(ec)) {
++        std::error_code e2;
++        if (!it->is_regular_file(e2)) continue;
++        const std::string name = it->path().filename().string();
++        const size_t el = sizeof(kExt) - 1;
++        if (name.size() > 1 && name[0] == '.' && name.size() >= 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) {
++            remove_retry(it->path());  // an unfinished write of an earlier run (the rename is the commit)
++            ++temps;
++            continue;
++        }
++        uint64_t key = 0;
++        if (name.size() != 16 + el || name.compare(16, el, kExt) != 0 || !parse_hex16(name.substr(0, 16), key)) continue;
++        const uint64_t size = (uint64_t)it->file_size(e2);
++        const int64_t mt = mtime_s(it->path());
++        bool foreign = !cfg_.warm;
++        if (cfg_.warm) {
++            InFile f;
++            Parsed pr;
++            std::string err;
++            bool other = false;
++            if (!f.open(it->path())) {
++                foreign = true;  // unreadable now (in use): counted, retried by the sweeps
++            } else if (!read_meta(f, size, cfg_.ident, pr, err, other) || pr.head.key != key) {
++                f.close();
++                if (other) foreign = true;
++                else { bad.emplace_back(name, err.empty() ? "key mismatch" : err); continue; }
++            } else {
++                auto e = std::make_shared<Entry>();
++                e->key = key;
++                e->toks = std::move(pr.toks);
++                e->imgs = std::move(pr.imgs);
++                for (auto& c : pr.cks) {
++                    Check k;
++                    k.len = c.fc.len;
++                    k.own = std::move(c.own);
++                    k.imgs = std::move(c.imgs);
++                    k.pin = c.fc.pin != 0;
++                    e->checks.push_back(std::move(k));
++                }
++                e->bytes = size;
++                e->used = mt;
++                e->state = State::disk;
++                entries_.push_back(e);
++                st_.files += 1;
++                st_.disk_bytes += size;
++                ++indexed;
++                continue;
++            }
++        }
++        if (foreign) {
++            foreign_.push_back(Foreign{name, size, mt});
++            st_.foreign_files += 1;
++            st_.foreign_bytes += size;
++        }
++    }
++    for (const auto& b : bad) {
++        say("removed " + b.first + " at start (" + b.second + ")");
++        remove_retry(fs::path(path_of(b.first)));
++        ++corrupt;
++        ++st_.corrupt;
++    }
++    std::sort(entries_.begin(), entries_.end(), [](const EntryPtr& a, const EntryPtr& b) { return a->used < b->used; });
++    (void)sweep_locked(0);
++    char b[400];
++    std::snprintf(b, sizeof b, "on: %s, %s start: indexed %zu (%.2f GiB), %llu other file%s kept (%.2f GiB: another engine identity%s), removed %zu "
++                  "unfinished and %zu damaged; cap %.1f GiB, %.1f GB written today of %.0f GB",
++                  cfg_.dir.c_str(), cfg_.warm ? "warm" : "cold", indexed, st_.disk_bytes / 1073741824.0, (unsigned long long)st_.foreign_files,
++                  st_.foreign_files == 1 ? "" : "s", st_.foreign_bytes / 1073741824.0, cfg_.warm ? "" : " or a cold start", temps, corrupt,
++                  cfg_.cap_bytes / 1073741824.0, st_.written_today / 1e9, cfg_.budget_bytes / 1e9);
++    say(b);
++}
++
++// ---------------------------------------------------------------- bookkeeping (mu_ held)
++
++void NcxConvTier::roll_day_locked() {
++    const std::string d = day_key();
++    if (d != day_) {
++        day_ = d;
++        st_.written_today = 0;
++    }
++}
++
++void NcxConvTier::save_budget_locked() {
++    (void)write_small(fs::path(cfg_.dir), "budget", day_ + " " + std::to_string(st_.written_today) + "\n");
++}
++
++size_t NcxConvTier::find_locked(uint64_t key) const {
++    for (size_t i = 0; i < entries_.size(); ++i)
++        if (entries_[i]->key == key) return i;
++    return SIZE_MAX;
++}
++
++bool NcxConvTier::remove_file(const std::string& name, uint64_t bytes) {
++    if (remove_retry(fs::path(path_of(name)))) return true;
++    // still held (a scanner): counted as another file, the next sweep tries again
++    foreign_.push_back(Foreign{name, bytes, now_s()});
++    st_.foreign_files += 1;
++    st_.foreign_bytes += bytes;
++    return false;
++}
++
++void NcxConvTier::remove_entry_locked(size_t i) {
++    const EntryPtr e = entries_[i];
++    if (e->state == State::disk) {
++        st_.files -= std::min<uint64_t>(st_.files, 1);
++        st_.disk_bytes -= std::min(st_.disk_bytes, e->bytes);
++        remove_file(hex16(e->key) + kExt, e->bytes);
++    } else if (e->state == State::queued) {
++        st_.pending -= std::min<uint64_t>(st_.pending, 1);
++        st_.pending_bytes -= std::min(st_.pending_bytes, e->bytes);
++    }
++    e->cancelled = true;
++    entries_.erase(entries_.begin() + (std::ptrdiff_t)i);
++}
++
++int NcxConvTier::sweep_locked(uint64_t incoming) {
++    const int64_t t = now_s();
++    size_t expired = 0, foreign_gone = 0, evicted = 0;
++    if (cfg_.ttl_s > 0) {
++        for (size_t i = 0; i < entries_.size();) {
++            const Entry& e = *entries_[i];
++            if (e.state == State::disk && e.readers == 0 && t - e.used > cfg_.ttl_s) { remove_entry_locked(i); ++st_.expired; ++expired; continue; }
++            ++i;
++        }
++    }
++    // other files: after the time to live, and first when the cap or the disk is short (they are never read by this engine)
++    auto drop_foreign = [&](size_t i) {
++        const Foreign f = foreign_[i];
++        foreign_.erase(foreign_.begin() + (std::ptrdiff_t)i);
++        st_.foreign_files -= std::min<uint64_t>(st_.foreign_files, 1);
++        st_.foreign_bytes -= std::min(st_.foreign_bytes, f.bytes);
++        if (remove_retry(fs::path(path_of(f.name)))) { ++st_.foreign_removed; ++foreign_gone; return true; }
++        return false;
++    };
++    for (size_t i = foreign_.size(); i-- > 0;)
++        if (cfg_.ttl_s > 0 && t - foreign_[i].mtime > cfg_.ttl_s) (void)drop_foreign(i);
++    auto oldest_foreign = [&]() {
++        size_t v = SIZE_MAX;
++        for (size_t i = 0; i < foreign_.size(); ++i)
++            if (v == SIZE_MAX || foreign_[i].mtime < foreign_[v].mtime) v = i;
++        return v;
++    };
++    auto oldest_own = [&]() {
++        size_t v = SIZE_MAX;
++        for (size_t i = 0; i < entries_.size(); ++i) {
++            const Entry& e = *entries_[i];
++            if (e.state == State::disk && e.readers == 0 && (v == SIZE_MAX || e.used < entries_[v]->used)) v = i;
++        }
++        return v;
++    };
++    // one file goes (another identity's first, then the least recently used of ours); false: nothing may go
++    auto free_one = [&]() {
++        const size_t f = oldest_foreign();
++        if (f != SIZE_MAX) {
++            const size_t before = foreign_.size();
++            drop_foreign(f);
++            return foreign_.size() < before;
++        }
++        const size_t o = oldest_own();
++        if (o == SIZE_MAX) return false;
++        remove_entry_locked(o);
++        ++st_.evicted;
++        ++evicted;
++        return true;
++    };
++    int rc = 0;
++    while (st_.disk_bytes + st_.foreign_bytes + incoming > cfg_.cap_bytes || st_.files + st_.foreign_files + (incoming ? 1 : 0) > cfg_.max_files) {
++        if (!free_one()) { rc = 1; break; }
++    }
++    if (rc == 0 && incoming && cfg_.min_free_bytes) {
++        for (;;) {
++            std::error_code ec;
++            const fs::space_info sp = fs::space(fs::path(cfg_.dir), ec);
++            if (ec || sp.available >= cfg_.min_free_bytes + incoming) break;
++            if (!free_one()) { rc = 2; break; }
++        }
++    }
++    if (expired || foreign_gone || evicted) {
++        char b[240];
++        std::snprintf(b, sizeof b, "removed %zu expired (unused for %lld h), %zu of another identity, %zu least recently used (cap %.1f GiB); "
++                      "%llu files, %.2f GiB", expired, (long long)(cfg_.ttl_s / 3600), foreign_gone, evicted, cfg_.cap_bytes / 1073741824.0,
++                      (unsigned long long)(st_.files + st_.foreign_files), (st_.disk_bytes + st_.foreign_bytes) / 1073741824.0);
++        say(b);
++    }
++    return rc;
++}
++
++// a file already holds this conversation: a later state of it, or all of it but fewer than regrow_tokens (228m cover_locked)
++size_t NcxConvTier::cover_locked(const std::vector<int>& toks, const std::vector<NcxImgSig>& imgs) const {
++    const size_t L = toks.size();
++    for (size_t i = entries_.size(); i-- > 0;) {
++        const Entry& e = *entries_[i];
++        if (e.cancelled) continue;
++        if (L <= e.toks.size() && std::equal(toks.begin(), toks.end(), e.toks.begin()) && ncx_imgs_match_live(imgs, e.imgs)) return i;
++        size_t m = 0;
++        for (const auto& c : e.checks) {
++            if (c.len <= m || c.len > L) continue;
++            const int* p = check_toks(e, c);
++            if (std::equal(p, p + c.len, toks.begin()) && ncx_imgs_match_live(c.imgs, imgs)) m = c.len;
++        }
++        if (m > 0 && (int64_t)(L - m) < cfg_.regrow_tokens) return i;
++    }
++    return SIZE_MAX;
++}
++
++NcxConvTier::Took NcxConvTier::filter_locked(const std::vector<int>& toks, const std::vector<NcxImgSig>& imgs, uint64_t est, size_t* cover) {
++    if ((int64_t)toks.size() < cfg_.min_tokens) return Took::small;
++    const size_t c = cover_locked(toks, imgs);
++    if (cover) *cover = c;
++    if (c != SIZE_MAX) return Took::kept;
++    roll_day_locked();
++    if (cfg_.budget_bytes == 0 || st_.written_today + st_.pending_bytes + est > cfg_.budget_bytes) return Took::budget;
++    if (st_.pending > 0 && st_.pending_bytes + est > cfg_.inflight_bytes) return Took::busy;
++    return Took::queued;
++}
++
++// ---------------------------------------------------------------- the serve side
++
++NcxConvTier::Took NcxConvTier::would_take(const std::vector<int>& toks, const std::vector<NcxImgSig>& imgs, uint64_t est_bytes) {
++    if (!started_) return Took::off;
++    std::lock_guard<std::mutex> lk(mu_);
++    return filter_locked(toks, imgs, est_bytes, nullptr);
++}
++
++NcxConvTier::Took NcxConvTier::evicted(std::unique_ptr<NcxParkedConv>&& p) {
++    std::unique_ptr<NcxParkedConv> img = std::move(p);  // freed on return unless queued (after the lock is let go)
++    if (!started_ || !img) return Took::off;
++    try {
++        std::lock_guard<std::mutex> lk(mu_);
++        const size_t tokens = img->toks.size();
++        const uint64_t est = file_bytes_of(*img);
++        size_t cover = SIZE_MAX;
++        const Took t = filter_locked(img->toks, img->imgs, est, &cover);
++        switch (t) {
++        case Took::small:
++            ++st_.drops_small;
++            return t;
++        case Took::kept: {
++            Entry& e = *entries_[cover];
++            e.used = now_s();
++            if (e.state == State::disk) touch(fs::path(path_of(e.key)));
++            ++st_.kept;
++            say("kept " + std::to_string(tokens) + " tokens: the file of " + std::to_string(e.toks.size()) + " tokens holds them (nothing written)");
++            return t;
++        }
++        case Took::budget:
++            ++st_.drops_budget;
++            say("dropped " + std::to_string(tokens) + " tokens (" + std::to_string(est >> 20) + " MiB: the day's write budget is used up)");
++            return t;
++        case Took::busy:
++            ++st_.drops_busy;
++            say("dropped " + std::to_string(tokens) + " tokens (the writer is behind: " + std::to_string(st_.pending_bytes >> 20) + " MiB waiting)");
++            return t;
++        default: break;
++        }
++        auto e = std::make_shared<Entry>();
++        do e->key = ++next_key_ * 0x9E3779B97F4A7C15ull;
++        while (e->key == 0 || find_locked(e->key) != SIZE_MAX);
++        e->toks = img->toks;
++        e->imgs = img->imgs;
++        for (const auto& c : img->ckpts) {
++            Check k;
++            k.len = (uint32_t)c.toks.size();
++            k.imgs = c.imgs;
++            k.pin = c.pin;
++            if (!(c.toks.size() <= e->toks.size() && std::equal(c.toks.begin(), c.toks.end(), e->toks.begin()))) k.own = c.toks;
++            e->checks.push_back(std::move(k));
++        }
++        e->bytes = est;
++        e->used = now_s();
++        e->state = State::queued;
++        e->image = std::move(img);
++        entries_.push_back(e);
++        ++st_.pending;
++        st_.pending_bytes += est;
++        work_.notify_one();
++        return Took::queued;
++    } catch (const std::exception&) {  // bad_alloc of the index copy: dropped as without the tier
++        std::lock_guard<std::mutex> lk(mu_);
++        ++st_.drops_io;
++        return Took::error;
++    }
++}
++
++NcxConvTier::Match NcxConvTier::best(const std::vector<int>& ids, const std::vector<uint64_t>& req_h, const std::vector<uint64_t>& req_b) const {
++    Match m;
++    if (!started_) return m;
++    std::lock_guard<std::mutex> lk(mu_);
++    // the checkpoint must leave >= 1 prompt token to forward (the parked rule of ncx_serve.inc)
++    for (size_t i = entries_.size(); i-- > 0;) {
++        const Entry& e = *entries_[i];
++        if (e.cancelled) continue;
++        for (const auto& c : e.checks) {
++            if (c.len <= m.tokens || c.len >= ids.size()) continue;
++            const int* p = check_toks(e, c);
++            if (!std::equal(p, p + c.len, ids.begin()) || !ncx_imgs_prefix_match(c.imgs, req_h, req_b)) continue;
++            m = Match{e.key, c.len, e.bytes, e.state != State::disk};
++        }
++    }
++    return m;
++}
++
++void NcxConvTier::hold(uint64_t key) {
++    std::lock_guard<std::mutex> lk(mu_);
++    const size_t i = find_locked(key);
++    if (i != SIZE_MAX) ++entries_[i]->readers;
++}
++
++void NcxConvTier::release(uint64_t key) {
++    std::lock_guard<std::mutex> lk(mu_);
++    const size_t i = find_locked(key);
++    if (i != SIZE_MAX && entries_[i]->readers > 0) --entries_[i]->readers;
++}
++
++std::unique_ptr<NcxParkedConv> NcxConvTier::load(uint64_t key, std::string& why) {
++    why.clear();
++    if (!started_) { why = "off"; return nullptr; }
++    std::unique_lock<std::mutex> lk(mu_);
++    size_t i = find_locked(key);
++    if (i == SIZE_MAX) { why = "the file is gone"; return nullptr; }
++    EntryPtr e = entries_[i];
++    if (e->state == State::queued) {
++        // still waiting for the writer: handed back as it is (228m load(): a queued image comes straight back from RAM)
++        std::unique_ptr<NcxParkedConv> p = std::move(e->image);
++        entries_.erase(entries_.begin() + (std::ptrdiff_t)i);
++        e->cancelled = true;
++        st_.pending -= std::min<uint64_t>(st_.pending, 1);
++        st_.pending_bytes -= std::min(st_.pending_bytes, e->bytes);
++        ++st_.loads_queued;
++        return p;
++    }
++    changed_.wait(lk, [&] { return e->state != State::writing || e->cancelled; });
++    if (e->cancelled || find_locked(key) == SIZE_MAX) { why = "the file is gone"; return nullptr; }
++    ++e->readers;
++    const uint64_t want = e->bytes;
++    const std::vector<int> etoks = e->toks;
++    lk.unlock();
++
++    std::unique_ptr<NcxParkedConv> p;
++    bool corrupt = false, verified = false;
++    try {
++        InFile f;
++        Parsed pr;
++        std::string err;
++        bool other = false;
++        const fs::path fp(path_of(key));
++        const bool opened = f.open(fp);
++        const uint64_t size = opened ? f.size() : 0;
++        if (!opened) {
++            why = "cannot open the file";
++        } else if (size != want || !read_meta(f, size, cfg_.ident, pr, err, other) || pr.toks != etoks) {
++            why = err.empty() ? "the file does not match its index entry" : err;
++            corrupt = true;
++        } else {
++            const FileHead& h = pr.head;
++            p.reset(new NcxParkedConv());
++            p->toks = std::move(pr.toks);
++            p->imgs = std::move(pr.imgs);
++            p->saved_len = h.saved_len;
++            p->mtp_mpos = h.mtp_mpos;
++            p->mtp_mpos_lo = h.mtp_mpos_lo;
++            p->mtp_ring_max = h.mtp_ring_max;
++            p->mtp_w = h.mtp_w;
++            // every buffer first, then the reads: a bad_alloc leaves the file as it is
++            p->ckpts.resize(pr.cks.size());
++            for (size_t k = 0; k < pr.cks.size(); ++k) {
++                NcxCkpt& c = p->ckpts[k];
++                const auto& pc = pr.cks[k];
++                if (pc.own.empty()) c.toks.assign(p->toks.begin(), p->toks.begin() + pc.fc.len);
++                else c.toks = pc.own;
++                c.imgs = pc.imgs;
++                c.mtp_ok = pc.fc.mtp_ok != 0;
++                c.pin = pc.fc.pin != 0;
++                c.blob.resize((size_t)pc.fc.blob_bytes);
++                c.hprev.resize((size_t)pc.fc.hprev_n);
++            }
++            p->dsa_kv.resize((size_t)h.dsa_kv_bytes);
++            p->mtp_ring.resize((size_t)h.mtp_ring_bytes);
++            uint64_t d = kSeed;
++            const bool check = cfg_.verify && (h.flags & kFlagDigest);
++            auto rd = [&](void* q, size_t n) {
++                if (!f.read(q, n)) return false;
++                if (check) d = mix(d, q, n);
++                return true;
++            };
++            bool ok = true;
++            for (auto& c : p->ckpts) ok = ok && rd(c.blob.data(), c.blob.size()) && rd(c.hprev.data(), c.hprev.size() * 2);
++            ok = ok && rd(p->dsa_kv.data(), p->dsa_kv.size()) && rd(p->mtp_ring.data(), p->mtp_ring.size());
++            FileTail tail{};
++            ok = ok && f.read(&tail, sizeof tail);
++            if (!ok || std::memcmp(tail.magic, kEnd, 8) != 0) { why = "short file"; corrupt = true; p.reset(); }
++            else if (check && tail.digest != d) { why = "payload digest mismatch"; corrupt = true; p.reset(); }
++            else verified = check;
++        }
++    } catch (const std::bad_alloc&) {
++        p.reset();
++        why = "not enough memory to read it (the file stays)";
++    }
++
++    lk.lock();
++    --e->readers;
++    if (!p) {
++        if (corrupt) {
++            ++st_.corrupt;
++            const size_t j = find_locked(key);
++            if (j != SIZE_MAX && e->readers == 0) remove_entry_locked(j);
++            say("removed " + hex16(key) + kExt + " (" + why + ")");
++        }
++        return nullptr;
++    }
++    e->used = now_s();
++    touch(fs::path(path_of(key)));
++    ++st_.loads;
++    if (verified) ++st_.verified;
++    return p;
++}
++
++bool NcxConvTier::drain(double max_s) {
++    if (!started_) return true;
++    std::unique_lock<std::mutex> lk(mu_);
++    auto idle = [&] {
++        if (busy_) return false;
++        for (const auto& x : entries_)
++            if (x->state != State::disk) return false;
++        return true;
++    };
++    if (max_s < 0) { changed_.wait(lk, idle); return true; }
++    return changed_.wait_for(lk, std::chrono::duration<double>(max_s), idle);
++}
++
++void NcxConvTier::pause(bool paused) {
++    {
++        std::lock_guard<std::mutex> lk(mu_);
++        paused_ = paused;
++    }
++    work_.notify_all();
++}
++
++// ---------------------------------------------------------------- the writer
++
++bool NcxConvTier::write_file(Entry& e, uint64_t& total, std::string& why) {
++    const NcxParkedConv& p = *e.image;
++    std::vector<uint8_t> meta;
++    meta.reserve((size_t)meta_bytes_of(p));
++    put_bytes(meta, p.toks.data(), p.toks.size() * 4);
++    put_imgs(meta, p.imgs);
++    for (const auto& c : p.ckpts) {
++        const bool prefix = c.toks.size() <= p.toks.size() && std::equal(c.toks.begin(), c.toks.end(), p.toks.begin());
++        FileCk fc{};
++        fc.len = (uint32_t)c.toks.size();
++        fc.n_imgs = (uint32_t)c.imgs.size();
++        fc.own = prefix ? 0u : 1u;
++        fc.mtp_ok = c.mtp_ok ? 1 : 0;
++        fc.pin = c.pin ? 1 : 0;
++        fc.blob_bytes = c.blob.size();
++        fc.hprev_n = c.hprev.size();
++        put(meta, fc);
++        if (!prefix) put_bytes(meta, c.toks.data(), c.toks.size() * 4);
++        put_imgs(meta, c.imgs);
++    }
++    FileHead h{};
++    std::memcpy(h.magic, kMagic, 8);
++    h.version = kVersion;
++    h.head_bytes = sizeof(FileHead);
++    h.ident = cfg_.ident;
++    h.key = e.key;
++    h.created = (int64_t)std::time(nullptr);
++    h.meta_bytes = meta.size();
++    h.file_bytes = sizeof(FileHead) + meta.size() + payload_bytes(p) + sizeof(FileTail);
++    h.flags = cfg_.verify ? kFlagDigest : 0u;
++    h.saved_len = p.saved_len;
++    h.mtp_mpos = p.mtp_mpos;
++    h.mtp_mpos_lo = p.mtp_mpos_lo;
++    h.mtp_ring_max = p.mtp_ring_max;
++    h.mtp_w = p.mtp_w;
++    h.n_toks = (uint32_t)p.toks.size();
++    h.n_imgs = (uint32_t)p.imgs.size();
++    h.n_ckpts = (uint32_t)p.ckpts.size();
++    h.dsa_kv_bytes = p.dsa_kv.size();
++    h.mtp_ring_bytes = p.mtp_ring.size();
++    h.meta_digest = 0;
++    uint64_t md = mix(kSeed, &h, sizeof h);
++    h.meta_digest = mix(md, meta.data(), meta.size());
++
++    const std::string name = hex16(e.key) + kExt;
++    const fs::path tmp = fs::path(cfg_.dir) / ("." + name + ".tmp"), dst = fs::path(cfg_.dir) / name;
++    uint64_t d = kSeed;
++    bool ok;
++    {
++        OutFile f;
++        ok = f.open(tmp);
++        if (!ok) why = "cannot create " + tmp.filename().string();
++        auto wr = [&](const void* q, size_t n, bool payload) {
++            if (!ok) return;
++            if (payload && cfg_.verify) d = mix(d, q, n);
++            ok = f.write(q, n);
++            if (!ok) why = "write failed (disk full?)";
++        };
++        wr(&h, sizeof h, false);
++        wr(meta.data(), meta.size(), false);
++        for (const auto& c : p.ckpts) { wr(c.blob.data(), c.blob.size(), true); wr(c.hprev.data(), c.hprev.size() * 2, true); }
++        wr(p.dsa_kv.data(), p.dsa_kv.size(), true);
++        wr(p.mtp_ring.data(), p.mtp_ring.size(), true);
++        FileTail tail{};
++        tail.digest = cfg_.verify ? d : 0;
++        std::memcpy(tail.magic, kEnd, 8);
++        wr(&tail, sizeof tail, false);
++        if (ok && !f.flush()) { ok = false; why = "flush failed"; }  // WRITE_THROUGH below covers only the rename
++        f.close();
++    }
++    if (ok) ok = publish(tmp, dst, why);
++    if (!ok) { remove_retry(tmp); return false; }
++    total = h.file_bytes;
++    return true;
++}
++
++void NcxConvTier::writer_loop() {
++    std::unique_lock<std::mutex> lk(mu_);
++    for (;;) {
++        EntryPtr e;
++        if (!paused_)
++            for (const auto& x : entries_)
++                if (x->state == State::queued) { e = x; break; }
++        if (!e) {
++            changed_.notify_all();
++            if (stop_) return;
++            // an idle minute: the day's budget and the time to live move on without writes
++            if (!work_.wait_for(lk, std::chrono::seconds(60), [&] {
++                    if (stop_) return true;
++                    if (paused_) return false;
++                    for (const auto& x : entries_) if (x->state == State::queued) return true;
++                    return false;
++                })) {
++                const std::string d = day_;
++                roll_day_locked();
++                if (d != day_) save_budget_locked();
++                (void)sweep_locked(0);
++            }
++            continue;
++        }
++        if (stop_) return;
++        const auto t0 = std::chrono::steady_clock::now();
++        roll_day_locked();
++        e->state = State::writing;
++        busy_ = true;
++        st_.pending -= std::min<uint64_t>(st_.pending, 1);
++        st_.pending_bytes -= std::min(st_.pending_bytes, e->bytes);
++        const int room = sweep_locked(e->bytes);
++        bool ok = false;
++        uint64_t total = 0;
++        std::string why;
++        if (room == 0) {
++            lk.unlock();
++            try {
++                ok = write_file(*e, total, why);
++            } catch (const std::exception& x) {
++                why = x.what();
++                ok = false;
++            }
++            e->image.reset();  // the RAM goes back now
++            lk.lock();
++        }
++        e->image.reset();
++        busy_ = false;
++        const size_t i = find_locked(e->key);
++        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        if (e->cancelled || i == SIZE_MAX) {
++            if (ok) remove_retry(fs::path(path_of(e->key)));
++            if (i != SIZE_MAX) entries_.erase(entries_.begin() + (std::ptrdiff_t)i);
++        } else if (ok) {
++            e->state = State::disk;
++            e->bytes = total;
++            e->used = now_s();
++            st_.files += 1;
++            st_.disk_bytes += total;
++            st_.written_today += total;
++            st_.written_bytes += total;
++            ++st_.spills;
++            // the older files of this conversation go: a strict prefix of it, or an earlier turn (its deepest unpinned checkpoint below
++            // its end - the end of its last prompt - starts this one but for its last few tokens; ncx_serve.inc park_live earlier_turn)
++            size_t gone = 0;
++            for (size_t j = 0; j < entries_.size();) {
++                const Entry& d = *entries_[j];
++                bool sup = false;
++                if (entries_[j] != e && d.state == State::disk && d.readers == 0 && d.toks.size() < e->toks.size()) {
++                    if (std::equal(d.toks.begin(), d.toks.end(), e->toks.begin()) && ncx_imgs_match_live(d.imgs, e->imgs)) sup = true;
++                    else if (cfg_.supersede_tail > 0) {
++                        const Check* dc = nullptr;
++                        for (const auto& c : d.checks)
++                            if (!c.pin && c.len < d.toks.size() && (!dc || c.len > dc->len)) dc = &c;
++                        if (dc) {
++                            const int* q = check_toks(d, *dc);
++                            size_t common = 0;
++                            while (common < dc->len && q[common] == e->toks[common]) ++common;
++                            sup = (int64_t)common >= cfg_.supersede_min && common + (size_t)cfg_.supersede_tail >= dc->len &&
++                                  ncx_imgs_match_live(dc->imgs, e->imgs);
++                        }
++                    }
++                }
++                if (sup) { remove_entry_locked(j); ++st_.superseded; ++gone; continue; }
++                ++j;
++            }
++            save_budget_locked();
++            char b[300];
++            std::snprintf(b, sizeof b, "wrote %zu tokens (%zu checkpoints, %.1f MiB) to %016llx%s in %.1f ms%s; %llu files, %.2f GiB, %.1f GB written today",
++                          e->toks.size(), e->checks.size(), total / 1048576.0, (unsigned long long)e->key, kExt, ms,
++                          gone ? (", " + std::to_string(gone) + " older file" + (gone == 1 ? "" : "s") + " of it removed").c_str() : "",
++                          (unsigned long long)(st_.files + st_.foreign_files), (st_.disk_bytes + st_.foreign_bytes) / 1073741824.0, st_.written_today / 1e9);
++            say(b);
++        } else {
++            if (room == 1) ++st_.drops_cap;
++            else if (room == 2) ++st_.drops_disk;
++            else ++st_.drops_io;
++            e->cancelled = true;
++            entries_.erase(entries_.begin() + (std::ptrdiff_t)i);
++            say("dropped " + std::to_string(e->toks.size()) + " tokens (" +
++                (room == 1 ? std::string("the disk cap: every file is in use") : room == 2 ? std::string("the disk's free-space floor")
++                                                                                          : "write failed: " + why) + ")");
++        }
++        changed_.notify_all();
++    }
++}
++
++// ---------------------------------------------------------------- status
++
++NcxConvTierStats NcxConvTier::stats() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    NcxConvTierStats s = st_;
++    s.budget = cfg_.budget_bytes;
++    return s;
++}
++
++std::string NcxConvTier::status_locked() const {
++    char b[400];
++    std::snprintf(b, sizeof b, "files=%llu disk=%.2fGiB foreign=%llu/%.2fGiB pending=%llu written_today=%.1fGB spills=%llu kept=%llu loads=%llu "
++                  "drops(small/budget/busy/cap/disk/io)=%llu/%llu/%llu/%llu/%llu/%llu expired=%llu evicted=%llu superseded=%llu corrupt=%llu",
++                  (unsigned long long)st_.files, st_.disk_bytes / 1073741824.0, (unsigned long long)st_.foreign_files, st_.foreign_bytes / 1073741824.0,
++                  (unsigned long long)st_.pending, st_.written_today / 1e9, (unsigned long long)st_.spills, (unsigned long long)st_.kept,
++                  (unsigned long long)(st_.loads + st_.loads_queued), (unsigned long long)st_.drops_small, (unsigned long long)st_.drops_budget,
++                  (unsigned long long)st_.drops_busy, (unsigned long long)st_.drops_cap, (unsigned long long)st_.drops_disk,
++                  (unsigned long long)st_.drops_io, (unsigned long long)st_.expired, (unsigned long long)st_.evicted,
++                  (unsigned long long)st_.superseded, (unsigned long long)st_.corrupt);
++    return b;
++}
++
++std::string NcxConvTier::status() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    return status_locked();
++}
+diff --git a/engine/src/nemochonk/ncx/ncx_convtier.hpp b/engine/src/nemochonk/ncx/ncx_convtier.hpp
+new file mode 100644
+index 000000000..2bee6a096
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_convtier.hpp
+@@ -0,0 +1,157 @@
++// ncx_convtier.hpp - SSD tier for `ncx serve` conversation states (step 3 of the conversation-cache port).
++//
++// A parked conversation (NcxParkedConv) that leaves the host-RAM cache is written to one file `<16hex>.ncxconv` in its own folder
++// (NCX_CONV_TIER_DIR); a later prompt that starts with one of its checkpoints reads it back into the RAM cache, where it is a
++// normal parked borrow donor.  Host-only C++ (no CUDA): the writer thread owns the states it writes.
++//
++// Ported rules of the 228m tier (Strata-228m engine/src/core/conversation_tier.cpp): min_tokens, a daily write budget, a disk
++// cap with least-recently-used removal, a time to live, cover/regrow (a file that holds all but fewer than regrow_tokens of a
++// state is kept instead of rewritten), removal of the older files of a conversation once a later one is written, a bound on
++// the bytes waiting for the writer, warm start (the index is rebuilt from the files' headers), and an identity of the engine
++// build + packs + KV layout in every file.  Differences:
++//   - one file per conversation, rewritten whole when it regrows (critique C4): the DSA KV is stored per layer as
++//     [kc len][vc len][ikc len], so any growth moves every offset; the rewrite is bounded by regrow_tokens and the day budget;
++//   - the time to live and the least-recently-used order come from the file's last write time (std::filesystem), which a
++//     load touches: 228m's mtime/touch are no-ops on Windows, so its files never expired (critique A4);
++//   - files of another identity (another build, pack, KV type, vision device) or an unindexed start count toward the cap,
++//     go first when it is short and are removed after the time to live (228m kept them outside its accounting);
++//   - the identity holds no argv / environment: serve rewrites --ram-gib from the free RAM on every start (228m's
++//     fingerprint did, which orphaned every file on each start);
++//   - writes go to `.<name>.tmp`, FlushFileBuffers, then MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH); renames and deletes
++//     retry on sharing violations (an antivirus scan of a new file) (critique B3).
++#pragma once
++
++#include "ncx_conv_types.hpp"
++
++#include <condition_variable>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++struct NcxConvTierCfg {
++    std::string dir;                              // the tier's own folder (never the 228m one: its scan deletes every .*.tmp)
++    uint64_t ident = 0;                           // engine build + packs + KV layout (ncx_main.cu); a file of another one is foreign
++    uint64_t cap_bytes = 64ull << 30;             // NCX_CONV_TIER_CAP_GB: all *.ncxconv files of the folder, foreign ones included
++    uint64_t budget_bytes = 256000000000ull;      // NCX_CONV_TIER_WRITE_GB_DAY: bytes written per UTC day
++    uint64_t inflight_bytes = 1ull << 30;         // NCX_CONV_TIER_INFLIGHT_MIB: states waiting for the writer (their RAM is not free yet)
++    uint64_t min_free_bytes = 64000000000ull;     // NCX_CONV_TIER_MIN_FREE_GB: free disk space a write must leave
++    int64_t min_tokens = 4096;                    // NCX_CONV_TIER_MIN_TOKENS
++    int64_t regrow_tokens = 8192;                 // NCX_CONV_TIER_REGROW_TOKENS: rewrite a held conversation only after this much growth
++    int supersede_tail = 8;                       // NCX_PARK_SUPERSEDE_TAIL: the earlier-turn rule of the park (ncx_serve.inc park_live)
++    int64_t supersede_min = 1024;                 // an earlier turn shares at least this many tokens with the later one
++    int64_t ttl_s = 168 * 3600;                   // NCX_CONV_TIER_TTL_H
++    size_t max_files = 2000;
++    bool warm = false;                            // NCX_CONV_TIER_WARM: index the files left by an earlier start of the same identity
++    bool verify = false;                          // NCX_CONV_TIER_VERIFY: a digest over the whole file, checked on load
++    std::function<void(const std::string&)> log;  // one event line (default: stderr "[ncx] conversation tier: ...")
++};
++
++struct NcxConvTierStats {
++    uint64_t files = 0, disk_bytes = 0, foreign_files = 0, foreign_bytes = 0, pending = 0, pending_bytes = 0;
++    uint64_t written_today = 0, written_bytes = 0, budget = 0;
++    uint64_t spills = 0, kept = 0, loads = 0, loads_queued = 0, verified = 0;
++    uint64_t drops_small = 0, drops_budget = 0, drops_busy = 0, drops_cap = 0, drops_disk = 0, drops_io = 0;
++    uint64_t expired = 0, evicted = 0, superseded = 0, foreign_removed = 0, corrupt = 0;
++};
++
++class NcxConvTier {
++public:
++    enum class Took { off, small, kept, budget, busy, queued, error };
++    struct Match {
++        uint64_t key = 0;     // 0: none
++        size_t tokens = 0;    // the longest checkpoint of the file that starts the prompt (shorter than the prompt)
++        uint64_t bytes = 0;   // the file's size (what a load allocates)
++        bool queued = false;  // still in RAM, waiting for the writer: a load hands it back without reading
++    };
++
++    NcxConvTier() = default;
++    ~NcxConvTier();
++    NcxConvTier(const NcxConvTier&) = delete;
++    NcxConvTier& operator=(const NcxConvTier&) = delete;
++
++    bool start(const NcxConvTierCfg& cfg, std::string& error);
++    bool on() const { return started_; }
++    const NcxConvTierCfg& cfg() const { return cfg_; }
++
++    // A conversation leaves the RAM cache.  Queued: the writer owns it now; anything else frees it before returning
++    // (small: under min_tokens, kept: a file holds it, budget / busy: the day budget / the in-flight bound, error: bad_alloc).
++    Took evicted(std::unique_ptr<NcxParkedConv>&& p);
++    // evicted()'s filters without the state: a park straight to disk asks before it copies the state off the GPU
++    Took would_take(const std::vector<int>& toks, const std::vector<NcxImgSig>& imgs, uint64_t est_bytes);
++    Match best(const std::vector<int>& ids, const std::vector<uint64_t>& req_h, const std::vector<uint64_t>& req_b) const;
++    void hold(uint64_t key);     // pins a file against the cap, the time to live and supersede (the RAM-first rule)
++    void release(uint64_t key);
++    // Reads one file back (a queued state is handed back as it is).  nullptr: why says why; a corrupt file is removed,
++    // a memory refusal keeps it.
++    std::unique_ptr<NcxParkedConv> load(uint64_t key, std::string& why);
++    bool drain(double max_s = -1.0);  // waits for the writer; false: still busy after max_s
++    void pause(bool paused);          // tests: hold the writer back
++    std::string status() const;
++    NcxConvTierStats stats() const;
++
++    static std::string day_key();     // "YYYYMMDD" (UTC): the budget file's day
++    // identity helpers: a file's size + its first (and last) MiB, mixed into h
++    static uint64_t mix_file(uint64_t h, const std::string& path, bool last_mib);
++    static uint64_t mix(uint64_t h, const void* p, size_t n);
++    static std::string self_exe_path();
++
++private:
++    enum class State { queued, writing, disk };
++    struct Check {
++        uint32_t len = 0;
++        std::vector<int> own;        // empty: the first len tokens of the entry's toks
++        std::vector<NcxImgSig> imgs;
++        bool pin = false;
++    };
++    struct Entry {
++        uint64_t key = 0;
++        std::vector<int> toks;
++        std::vector<NcxImgSig> imgs;
++        std::vector<Check> checks;
++        uint64_t bytes = 0;
++        int64_t used = 0;
++        State state = State::queued;
++        int readers = 0;
++        bool cancelled = false;
++        std::unique_ptr<NcxParkedConv> image;
++    };
++    using EntryPtr = std::shared_ptr<Entry>;
++    struct Foreign {
++        std::string name;
++        uint64_t bytes = 0;
++        int64_t mtime = 0;
++    };
++
++    std::string path_of(uint64_t key) const;
++    std::string path_of(const std::string& name) const;
++    void say(const std::string& s) const;
++    void scan();
++    void writer_loop();
++    bool write_file(Entry& e, uint64_t& total, std::string& why);
++    int sweep_locked(uint64_t incoming);  // 0: room for `incoming`, 1: the cap is held by files in use, 2: the disk floor
++    size_t find_locked(uint64_t key) const;
++    void remove_entry_locked(size_t i);
++    bool remove_file(const std::string& name, uint64_t bytes);
++    Took filter_locked(const std::vector<int>& toks, const std::vector<NcxImgSig>& imgs, uint64_t est, size_t* cover);
++    size_t cover_locked(const std::vector<int>& toks, const std::vector<NcxImgSig>& imgs) const;
++    void roll_day_locked();
++    void save_budget_locked();
++    std::string status_locked() const;
++    static const int* check_toks(const Entry& e, const Check& c) { return c.own.empty() ? e.toks.data() : c.own.data(); }
++
++    NcxConvTierCfg cfg_;
++    bool started_ = false;
++    mutable std::mutex mu_;
++    std::condition_variable work_, changed_;
++    std::vector<EntryPtr> entries_;
++    std::vector<Foreign> foreign_;
++    NcxConvTierStats st_;
++    std::string day_;
++    uint64_t next_key_ = 0;
++    bool stop_ = false, paused_ = false, busy_ = false;
++    std::thread writer_;
++};
+diff --git a/engine/src/nemochonk/ncx/ncx_convtier_test.cpp b/engine/src/nemochonk/ncx/ncx_convtier_test.cpp
+new file mode 100644
+index 000000000..ea512f5d9
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_convtier_test.cpp
+@@ -0,0 +1,412 @@
++// ncx_convtier_test.cpp - unit test of the ncx SSD conversation tier (ncx_convtier.cpp), host only: round trip byte-identical
++// (also with VERIFY and a damaged file), a queued state handed back, cover/regrow and supersede, the cap (other identities
++// first), the time to live through the file's last write time, the day budget file, the in-flight bound, and warm start.
++// usage: ncx_convtier_test [folder]   (default: a fresh folder under the temp directory, removed at the end)
++#include "ncx_convtier.hpp"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <random>
++#include <string>
++#include <vector>
++
++namespace fs = std::filesystem;
++
++static int g_fail = 0, g_pass = 0;
++#define CHECK(c)                                                                         \
++    do {                                                                                 \
++        if (c) ++g_pass;                                                                 \
++        else { ++g_fail; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } \
++    } while (0)
++
++static std::vector<std::string> g_log;
++
++// a synthetic parked conversation: `len` tokens (seeded), checkpoints at every 4096 and the end (+ one pinned at 300), random state bytes
++static std::unique_ptr<NcxParkedConv> make_conv(uint32_t seed, int len, int prefix_seed = -1, int prefix_len = 0, bool with_img = false) {
++    std::mt19937 rng(seed);
++    auto p = std::make_unique<NcxParkedConv>();
++    p->saved_len = len;
++    p->toks.resize((size_t)len);
++    std::mt19937 rp(prefix_seed >= 0 ? (uint32_t)prefix_seed : seed);
++    for (int i = 0; i < len; ++i) p->toks[(size_t)i] = (i < prefix_len ? (int)(rp() % 200000) : (int)(rng() % 200000)) + 11;
++    if (with_img) {
++        for (int i = 20; i < 84; ++i) p->toks[(size_t)i] = 10;
++        p->imgs.push_back(NcxImgSig{0x1234567890abcdefull + seed, 4096 + seed, 64});
++    }
++    auto add = [&](int at, bool pin) {
++        NcxCkpt c;
++        c.toks.assign(p->toks.begin(), p->toks.begin() + at);
++        if (with_img && at > 84) c.imgs = p->imgs;
++        c.blob.resize(1000 + (size_t)(rng() % 64));
++        for (auto& b : c.blob) b = (uint8_t)rng();
++        c.mtp_ok = (at % 2) == 0;
++        if (c.mtp_ok) { c.hprev.resize(32); for (auto& h : c.hprev) h = (uint16_t)rng(); }
++        c.pin = pin;
++        p->ckpts.push_back(std::move(c));
++    };
++    if (len > 300) add(300, true);
++    for (int at = 4096; at < len; at += 4096) add(at, false);
++    add(len, false);
++    p->dsa_kv.resize((size_t)len * 24);
++    for (auto& b : p->dsa_kv) b = (uint8_t)rng();
++    p->mtp_ring.resize(256);
++    for (auto& b : p->mtp_ring) b = (uint8_t)rng();
++    p->mtp_mpos = len - 1;
++    p->mtp_mpos_lo = len / 2;
++    p->mtp_ring_max = len;
++    p->mtp_w = 16;
++    return p;
++}
++
++static bool same(const NcxParkedConv& a, const NcxParkedConv& b) {
++    if (a.toks != b.toks || a.saved_len != b.saved_len || a.dsa_kv != b.dsa_kv || a.mtp_ring != b.mtp_ring || a.mtp_mpos != b.mtp_mpos ||
++        a.mtp_mpos_lo != b.mtp_mpos_lo || a.mtp_ring_max != b.mtp_ring_max || a.mtp_w != b.mtp_w || a.imgs.size() != b.imgs.size() ||
++        a.ckpts.size() != b.ckpts.size())
++        return false;
++    if (!ncx_imgs_match_live(a.imgs, b.imgs)) return false;
++    for (size_t i = 0; i < a.ckpts.size(); ++i) {
++        const NcxCkpt &x = a.ckpts[i], &y = b.ckpts[i];
++        if (x.toks != y.toks || x.blob != y.blob || x.hprev != y.hprev || x.mtp_ok != y.mtp_ok || x.pin != y.pin || x.imgs.size() != y.imgs.size() ||
++            !ncx_imgs_match_live(x.imgs, y.imgs))
++            return false;
++    }
++    return true;
++}
++
++static NcxConvTierCfg base_cfg(const fs::path& dir) {
++    NcxConvTierCfg c;
++    c.dir = dir.string();
++    c.ident = 0xC0FFEE;
++    c.cap_bytes = 1ull << 30;
++    c.budget_bytes = 1ull << 30;
++    c.inflight_bytes = 1ull << 30;
++    c.min_free_bytes = 0;
++    c.min_tokens = 1024;
++    c.regrow_tokens = 2048;
++    c.ttl_s = 3600;
++    c.warm = true;
++    c.log = [](const std::string& s) { g_log.push_back(s); std::fprintf(stderr, "  tier: %s\n", s.c_str()); };
++    return c;
++}
++
++static size_t n_conv_files(const fs::path& dir) {
++    size_t n = 0;
++    for (const auto& e : fs::directory_iterator(dir))
++        if (e.path().extension() == ".ncxconv") ++n;
++    return n;
++}
++static uint64_t conv_bytes(const fs::path& dir) {
++    uint64_t n = 0;
++    for (const auto& e : fs::directory_iterator(dir))
++        if (e.path().extension() == ".ncxconv") n += e.file_size();
++    return n;
++}
++static std::vector<int> prompt_of(const NcxParkedConv& p, int extra) {
++    std::vector<int> ids = p.toks;
++    for (int i = 0; i < extra; ++i) ids.push_back(7);
++    return ids;
++}
++
++int main(int argc, char** argv) {
++    const bool own_dir = argc < 2;
++    const fs::path root = own_dir ? fs::temp_directory_path() / ("ncx_convtier_test_" + std::to_string((unsigned long long)
++                                    std::chrono::steady_clock::now().time_since_epoch().count())) : fs::path(argv[1]);
++    std::error_code ec;
++    fs::remove_all(root, ec);
++    fs::create_directories(root);
++    const std::vector<uint64_t> no_h, no_b;
++
++    // ---- 1. round trip: write, best(), load() byte-identical; VERIFY digest; warm start of a second instance
++    {
++        const fs::path d = root / "roundtrip";
++        auto cfg = base_cfg(d);
++        cfg.verify = true;
++        auto src = make_conv(1, 9000, -1, 0, true);
++        const NcxParkedConv copy = *src;
++        {
++            NcxConvTier t;
++            std::string err;
++            CHECK(t.start(cfg, err));
++            CHECK(t.evicted(std::move(src)) == NcxConvTier::Took::queued);
++            CHECK(t.drain(30));
++            CHECK(n_conv_files(d) == 1);
++            const std::vector<int> ids = prompt_of(copy, 5);
++            std::vector<uint64_t> h{copy.imgs[0].hash}, b{copy.imgs[0].bytes};
++            NcxConvTier::Match m = t.best(ids, h, b);
++            CHECK(m.key != 0 && m.tokens == 9000 && !m.queued && m.bytes == conv_bytes(d));
++            CHECK(t.best(ids, no_h, no_b).tokens == 0);  // without the picture: every checkpoint holds it
++            std::string why;
++            auto back = t.load(m.key, why);
++            CHECK(back && same(*back, copy));
++            CHECK(t.stats().verified == 1);
++            // the same state again: the file holds it, nothing is written
++            CHECK(t.evicted(std::move(back)) == NcxConvTier::Took::kept);
++            CHECK(t.drain(30) && t.stats().spills == 1);
++        }
++        {
++            NcxConvTier t2;  // warm start
++            std::string err;
++            CHECK(t2.start(cfg, err));
++            NcxConvTier::Match m = t2.best(prompt_of(copy, 1), {copy.imgs[0].hash}, {copy.imgs[0].bytes});
++            CHECK(m.tokens == 9000);
++            std::string why;
++            auto back = t2.load(m.key, why);
++            CHECK(back && same(*back, copy));
++        }
++        {
++            auto c2 = cfg;
++            c2.warm = false;  // a cold start indexes nothing; the file counts as another one
++            NcxConvTier t3;
++            std::string err;
++            CHECK(t3.start(c2, err));
++            CHECK(t3.best(prompt_of(copy, 1), {copy.imgs[0].hash}, {copy.imgs[0].bytes}).tokens == 0);
++            CHECK(t3.stats().foreign_files == 1 && t3.stats().files == 0);
++        }
++        // a damaged payload byte: VERIFY refuses and removes the file
++        {
++            fs::path f;
++            for (const auto& e : fs::directory_iterator(d)) if (e.path().extension() == ".ncxconv") f = e.path();
++            {
++                std::fstream io(f, std::ios::in | std::ios::out | std::ios::binary);
++                io.seekp((std::streamoff)fs::file_size(f) - 200);
++                char c = 0;
++                io.read(&c, 1);
++                io.seekp((std::streamoff)fs::file_size(f) - 200);
++                c ^= 0x5a;
++                io.write(&c, 1);
++            }
++            NcxConvTier t4;
++            std::string err;
++            CHECK(t4.start(cfg, err));
++            NcxConvTier::Match m = t4.best(prompt_of(copy, 1), {copy.imgs[0].hash}, {copy.imgs[0].bytes});
++            CHECK(m.tokens == 9000);
++            std::string why;
++            CHECK(!t4.load(m.key, why));
++            CHECK(why.find("digest") != std::string::npos);
++            CHECK(n_conv_files(d) == 0 && t4.stats().corrupt == 1);
++        }
++    }
++
++    // ---- 2. a state still waiting for the writer comes back from RAM; min_tokens; budget; in-flight bound
++    {
++        const fs::path d = root / "queue";
++        auto cfg = base_cfg(d);
++        NcxConvTier t;
++        std::string err;
++        CHECK(t.start(cfg, err));
++        t.pause(true);
++        auto a = make_conv(2, 5000);
++        const NcxParkedConv copy = *a;
++        CHECK(t.evicted(std::move(a)) == NcxConvTier::Took::queued);
++        NcxConvTier::Match m = t.best(prompt_of(copy, 1), no_h, no_b);
++        CHECK(m.queued && m.tokens == 5000);
++        std::string why;
++        auto back = t.load(m.key, why);
++        CHECK(back && same(*back, copy) && t.stats().loads_queued == 1);
++        CHECK(t.evicted(make_conv(3, 500)) == NcxConvTier::Took::small);
++        t.pause(false);
++        CHECK(t.drain(30) && n_conv_files(d) == 0);
++    }
++    {
++        const fs::path d = root / "budget";
++        fs::create_directories(d);
++        { std::ofstream(d / "budget") << "19700101 999999999999\n"; }  // another day's count starts again
++        auto cfg = base_cfg(d);
++        cfg.budget_bytes = 400000;  // one 9K state (~230 KB), not two
++        {
++            NcxConvTier t;
++            std::string err;
++            CHECK(t.start(cfg, err));
++            CHECK(t.stats().written_today == 0);
++            CHECK(t.evicted(make_conv(4, 9000)) == NcxConvTier::Took::queued);
++            CHECK(t.drain(30));
++            CHECK(t.evicted(make_conv(5, 9000)) == NcxConvTier::Took::budget);
++            CHECK(t.stats().written_today > 0);
++        }
++        std::ifstream bf(d / "budget");
++        std::string day;
++        unsigned long long n = 0;
++        bf >> day >> n;
++        CHECK(day == NcxConvTier::day_key() && n > 0);
++        {
++            NcxConvTier t;  // today's count is read back
++            std::string err;
++            CHECK(t.start(cfg, err));
++            CHECK(t.stats().written_today == n);
++        }
++        auto c2 = base_cfg(root / "inflight");
++        c2.inflight_bytes = 300000;
++        NcxConvTier t;
++        std::string err;
++        CHECK(t.start(c2, err));
++        t.pause(true);
++        CHECK(t.evicted(make_conv(6, 9000)) == NcxConvTier::Took::queued);  // one is always taken
++        CHECK(t.evicted(make_conv(7, 9000)) == NcxConvTier::Took::busy);
++        t.pause(false);
++        CHECK(t.drain(30));
++    }
++
++    // ---- 3. cover / regrow; supersede of the older file of a conversation
++    {
++        const fs::path d = root / "regrow";
++        auto cfg = base_cfg(d);
++        NcxConvTier t;
++        std::string err;
++        CHECK(t.start(cfg, err));
++        CHECK(t.evicted(make_conv(8, 9000)) == NcxConvTier::Took::queued);
++        CHECK(t.drain(30));
++        // the same conversation 1000 tokens longer (its 4096/8192/9000-prefix checkpoints are in the file): kept, nothing written
++        CHECK(t.evicted(make_conv(9, 10000, 8, 9000)) == NcxConvTier::Took::kept);
++        // a shorter state of it: kept (the file holds a later one)
++        CHECK(t.evicted(make_conv(10, 6000, 8, 6000)) == NcxConvTier::Took::kept);
++        // 4000 longer: rewritten, the older file goes (a strict prefix)
++        auto big = make_conv(11, 13000, 8, 9000);
++        const NcxParkedConv bigc = *big;
++        CHECK(t.evicted(std::move(big)) == NcxConvTier::Took::queued);
++        CHECK(t.drain(30));
++        CHECK(n_conv_files(d) == 1 && t.stats().superseded == 1);
++        // an earlier turn: its tokens end differently from the next state, but its last prompt (deepest unpinned checkpoint below
++        // its end) is shared but for the last 2 tokens
++        auto turn1 = make_conv(12, 20000, 30, 20000);
++        turn1->toks[19999] = 5;  // the generated end of turn 1 differs from turn 2's rendering
++        turn1->ckpts.back().toks[19999] = 5;
++        NcxCkpt tb;  // the turn-end checkpoint 2 tokens before the next prompt's divergence
++        tb.toks.assign(turn1->toks.begin(), turn1->toks.begin() + 18002);
++        tb.toks[18000] = 3; tb.toks[18001] = 4;
++        tb.blob.assign(100, 1);
++        turn1->ckpts.insert(turn1->ckpts.end() - 1, tb);
++        CHECK(t.evicted(std::move(turn1)) == NcxConvTier::Took::queued);
++        CHECK(t.drain(30));
++        const uint64_t sup0 = t.stats().superseded;
++        auto turn2 = make_conv(13, 31000, 30, 18000);  // shares 18000 tokens: the earlier turn's last prompt but for 2 tokens
++        CHECK(t.evicted(std::move(turn2)) == NcxConvTier::Took::queued);
++        CHECK(t.drain(30));
++        CHECK(t.stats().superseded == sup0 + 1);
++        CHECK(n_conv_files(d) == 2);  // bigc's file and turn 2's
++        CHECK(t.best(prompt_of(bigc, 3), no_h, no_b).tokens == 13000);
++        // a longer sibling that shares only the pinned header (300 tokens) of turn 2 supersedes nothing
++        const uint64_t sup1 = t.stats().superseded;
++        CHECK(t.evicted(make_conv(14, 40000, 30, 300)) == NcxConvTier::Took::queued);
++        CHECK(t.drain(30) && t.stats().superseded == sup1 && n_conv_files(d) == 3);
++    }
++
++    // ---- 4. cap: least recently used first, files of another identity before ours; files in use stay
++    {
++        const fs::path d = root / "cap";
++        auto cfg = base_cfg(d);
++        uint64_t one = 0;
++        {
++            auto other = cfg;
++            other.ident = 0xBAD;  // another build
++            NcxConvTier t;
++            std::string err;
++            CHECK(t.start(other, err));
++            CHECK(t.evicted(make_conv(20, 9000)) == NcxConvTier::Took::queued);
++            CHECK(t.drain(30));
++            one = conv_bytes(d);
++        }
++        cfg.cap_bytes = one * 2 + one / 2;  // room for two
++        NcxConvTier t;
++        std::string err;
++        CHECK(t.start(cfg, err));
++        CHECK(t.stats().foreign_files == 1);
++        auto a = make_conv(21, 9000);
++        const NcxParkedConv ac = *a;
++        CHECK(t.evicted(std::move(a)) == NcxConvTier::Took::queued);
++        CHECK(t.drain(30));
++        CHECK(t.evicted(make_conv(22, 9000)) == NcxConvTier::Took::queued);  // the other identity's file goes first
++        CHECK(t.drain(30));
++        CHECK(t.stats().foreign_files == 0 && t.stats().foreign_removed == 1 && n_conv_files(d) == 2);
++        // a is held (the RAM-first rule pins it): the next one evicts the other file instead
++        NcxConvTier::Match m = t.best(prompt_of(ac, 1), no_h, no_b);
++        CHECK(m.tokens == 9000);
++        t.hold(m.key);
++        CHECK(t.evicted(make_conv(23, 9000)) == NcxConvTier::Took::queued);
++        CHECK(t.drain(30));
++        CHECK(t.best(prompt_of(ac, 1), no_h, no_b).tokens == 9000 && t.stats().evicted == 1);
++        t.release(m.key);
++        CHECK(conv_bytes(d) <= cfg.cap_bytes);
++    }
++
++    // ---- 5. time to live from the files' last write time (also other identities' files and leftovers of a write)
++    {
++        const fs::path d = root / "ttl";
++        auto cfg = base_cfg(d);
++        uint64_t keep_key = 0;
++        auto keep = make_conv(31, 9000);
++        const NcxParkedConv keepc = *keep;
++        {
++            NcxConvTier t;
++            std::string err;
++            CHECK(t.start(cfg, err));
++            CHECK(t.evicted(make_conv(30, 9000)) == NcxConvTier::Took::queued);
++            CHECK(t.evicted(std::move(keep)) == NcxConvTier::Took::queued);
++            CHECK(t.drain(30));
++            keep_key = t.best(prompt_of(keepc, 1), no_h, no_b).key;
++        }
++        {
++            auto other = cfg;
++            other.ident = 0xBAD;
++            NcxConvTier t;
++            std::string err;
++            CHECK(t.start(other, err));
++            CHECK(t.evicted(make_conv(32, 9000)) == NcxConvTier::Took::queued);
++            CHECK(t.drain(30));
++        }
++        { std::ofstream(d / ".0123456789abcdef.ncxconv.tmp") << "half"; }
++        CHECK(n_conv_files(d) == 3);
++        // everything but `keep` is two days old
++        char kn[32];
++        std::snprintf(kn, sizeof kn, "%016llx.ncxconv", (unsigned long long)keep_key);
++        for (const auto& e : fs::directory_iterator(d))
++            if (e.path().extension() == ".ncxconv" && e.path().filename().string() != kn)
++                fs::last_write_time(e.path(), fs::file_time_type::clock::now() - std::chrono::hours(48));
++        NcxConvTier t;
++        std::string err;
++        CHECK(t.start(cfg, err));
++        CHECK(n_conv_files(d) == 1 && !fs::exists(d / ".0123456789abcdef.ncxconv.tmp"));
++        CHECK(t.stats().expired == 1 && t.stats().foreign_removed == 1);
++        NcxConvTier::Match m = t.best(prompt_of(keepc, 1), no_h, no_b);
++        CHECK(m.key == keep_key && m.tokens == 9000);
++        // a load touches the file: its last write time is now
++        fs::last_write_time(d / kn, fs::file_time_type::clock::now() - std::chrono::minutes(50));
++        std::string why;
++        CHECK(t.load(m.key, why) != nullptr);
++        const auto age = fs::file_time_type::clock::now() - fs::last_write_time(d / kn);
++        CHECK(age < std::chrono::minutes(1));
++    }
++
++    // ---- 6. a damaged head is removed at a warm start; an unknown file is left alone
++    {
++        const fs::path d = root / "damaged";
++        auto cfg = base_cfg(d);
++        {
++            NcxConvTier t;
++            std::string err;
++            CHECK(t.start(cfg, err));
++            CHECK(t.evicted(make_conv(40, 9000)) == NcxConvTier::Took::queued);
++            CHECK(t.drain(30));
++        }
++        fs::path f;
++        for (const auto& e : fs::directory_iterator(d)) if (e.path().extension() == ".ncxconv") f = e.path();
++        {
++            std::fstream io(f, std::ios::in | std::ios::out | std::ios::binary);
++            io.seekp(140);
++            const char c = 0x77;
++            io.write(&c, 1);
++        }
++        { std::ofstream(d / "notes.txt") << "not ours"; }
++        NcxConvTier t;
++        std::string err;
++        CHECK(t.start(cfg, err));
++        CHECK(n_conv_files(d) == 0 && t.stats().corrupt == 1 && fs::exists(d / "notes.txt"));
++    }
++
++    if (own_dir) fs::remove_all(root, ec);
++    std::printf("ncx_convtier_test: %d passed, %d failed\n", g_pass, g_fail);
++    return g_fail ? 1 : 0;
++}
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 83494a439..89b212fc9 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -19,6 +19,7 @@
+ #include "ncx_elastic_hip.hpp"
+ #include "ncx_peer.hpp"
+ #include "ncx_vision.hpp"
++#include "ncx_convtier.hpp"  // the SSD conversation tier (host C++, global scope: ncx_serve.inc is included inside this file's anonymous namespace)
+ #include "nc_pdl.cuh"
+ #include "strata/core/conversation_memory.hpp"  // evict_for_ram: the conversation-cache RAM gate (header-only template)
+ 
+@@ -4790,9 +4791,52 @@ int main(int argc, char** argv) {
+         g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0);
+         if (g_serve_spec) gdp_hist_setup(e);
+         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
++        // The SSD tier of the conversation cache (ncx_convtier.hpp; step 3 of the 228m conversation-cache port): NCX_CONV_TIER_DIR turns
++        // it on, next to --conversation-cache-mib.  NCX_-prefixed, so the 228m engine (STRATA_CONV_TIER_*) never reads them.
++        NcxConvTier conv_tier;
++        int tier_min_gain = 2048;
++        bool tier_save_on_exit = false;
++        const char* tier_dir = std::getenv("NCX_CONV_TIER_DIR");
++        if (tier_dir && *tier_dir && prefix_cache_arg != 0 && conv_cache_mib_arg > 0) {
++            auto envf = [](const char* k, double d) { const char* v = std::getenv(k); return v && *v ? std::atof(v) : d; };
++            NcxConvTierCfg tc;
++            tc.dir = tier_dir;
++            tc.cap_bytes = (uint64_t)(envf("NCX_CONV_TIER_CAP_GB", 64) * 1073741824.0);
++            tc.budget_bytes = (uint64_t)(envf("NCX_CONV_TIER_WRITE_GB_DAY", 256) * 1e9);
++            tc.inflight_bytes = (uint64_t)(envf("NCX_CONV_TIER_INFLIGHT_MIB", 1024) * 1048576.0);
++            tc.min_free_bytes = (uint64_t)(envf("NCX_CONV_TIER_MIN_FREE_GB", 64) * 1e9);
++            tc.min_tokens = (int64_t)envf("NCX_CONV_TIER_MIN_TOKENS", 4096);
++            tc.regrow_tokens = (int64_t)envf("NCX_CONV_TIER_REGROW_TOKENS", 8192);
++            tc.supersede_tail = (int)envf("NCX_PARK_SUPERSEDE_TAIL", 8);
++            tc.supersede_min = std::max(16, conv_cache_min_tokens_arg);
++            tc.ttl_s = (int64_t)(envf("NCX_CONV_TIER_TTL_H", 168) * 3600.0);
++            tc.warm = envf("NCX_CONV_TIER_WARM", 0) != 0;
++            tc.verify = envf("NCX_CONV_TIER_VERIFY", 0) != 0;
++            tier_min_gain = (int)envf("NCX_CONV_TIER_MIN_GAIN", 2048);
++            tier_save_on_exit = envf("NCX_CONV_TIER_SAVE_ON_EXIT", 0) != 0;
++            // Identity: the build (version + the exe's size and first/last MiB; NCX_CONV_TIER_IDENT_EXE=0 leaves the exe out), the
++            // packs (size + first MiB), the resolved KV type (Q8_0 / Q4_0 can be picked at start) and state geometry, and the vision
++            // encoder's device (CPU and GPU image rows are not bit-identical; critique C5).  No argv, no environment: serve rewrites
++            // --ram-gib from the free RAM on every start, which orphaned every file of the 228m tier.
++            size_t n_dsa = 0, n_gdp = 0;
++            for (const auto& l : e.L) { n_dsa += (l.mixer == 2); n_gdp += (l.mixer == 1); }
++            uint64_t id = NcxConvTier::mix(14695981039346656037ull, NCX_VERSION, std::strlen(NCX_VERSION));
++            if (envf("NCX_CONV_TIER_IDENT_EXE", 1) != 0) id = NcxConvTier::mix_file(id, NcxConvTier::self_exe_path(), true);
++            id = NcxConvTier::mix_file(id, model, false);
++            if (!dmtp_path.empty()) id = NcxConvTier::mix_file(id, dmtp_path, false);
++            if (!vision_pack.empty()) id = NcxConvTier::mix_file(id, vision_pack, false);
++            const int64_t geo[] = {(int64_t)e.kv_type, (int64_t)e.mtp.loaded, (int64_t)e.mtp.W_mtp, ATT_HD, IDX_HD, (int64_t)n_dsa, (int64_t)n_gdp,
++                                   (int64_t)ncx_ckpt_layer_bytes(), H, vision_pack.empty() ? -1 : (vision_enc.on_gpu() ? 1 : 0)};
++            id = NcxConvTier::mix(id, geo, sizeof geo);
++            tc.ident = id;
++            std::string terr;
++            if (!conv_tier.start(tc, terr)) std::fprintf(stderr, "[ncx] conversation tier: off (%s)\n", terr.c_str());
++        } else if (tier_dir && *tier_dir) {
++            std::fprintf(stderr, "[ncx] conversation tier: off (it needs --conversation-cache-mib > 0 and the prefix cache)\n");
++        }
+         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
+                              conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, conv_cache_min_free_mib_arg,
+-                             boundary_ckpts_arg != 0);
++                             boundary_ckpts_arg != 0, conv_tier.on() ? &conv_tier : nullptr, tier_min_gain, tier_save_on_exit);
+     }
+     if (cmd == "image") {
+         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index c02ce970d..b9520ee11 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -17,11 +17,8 @@
+ // logits). Every checkpoint is also validated against the tokens that currently occupy the live KV, because a later request that
+ // diverged overwrote the KV beyond its common prefix.
+ 
+-struct NcxImgSig {
+-    uint64_t hash = 0;
+-    uint64_t bytes = 0;
+-    int n_tokens = 0;
+-};
++// NcxImgSig, NcxCkpt, NcxParkedConv and the prefix helpers live in ncx_conv_types.hpp (pure std types: the SSD tier's writer
++// thread owns parked conversations, ncx_convtier.cpp); ncx_main.cu includes it with ncx_convtier.hpp at file scope.
+ 
+ static bool ncx_hash_file(const std::string& path, uint64_t& hash_out, uint64_t& bytes_out) {
+     std::FILE* fp = std::fopen(path.c_str(), "rb");
+@@ -43,36 +40,6 @@ static bool ncx_hash_file(const std::string& path, uint64_t& hash_out, uint64_t&
+     return true;
+ }
+ 
+-static bool ncx_imgs_prefix_match(const std::vector<NcxImgSig>& c_imgs, const std::vector<uint64_t>& req_h, const std::vector<uint64_t>& req_b) {
+-    if (c_imgs.size() > req_h.size()) return false;
+-    for (size_t i = 0; i < c_imgs.size(); ++i) {
+-        if (c_imgs[i].hash != req_h[i] || c_imgs[i].bytes != req_b[i]) return false;
+-    }
+-    return true;
+-}
+-
+-static bool ncx_imgs_match_live(const std::vector<NcxImgSig>& c_imgs, const std::vector<NcxImgSig>& live_imgs) {
+-    if (c_imgs.size() > live_imgs.size()) return false;
+-    for (size_t i = 0; i < c_imgs.size(); ++i) {
+-        if (c_imgs[i].hash != live_imgs[i].hash || c_imgs[i].bytes != live_imgs[i].bytes || c_imgs[i].n_tokens != live_imgs[i].n_tokens) return false;
+-    }
+-    return true;
+-}
+-
+-struct NcxCkpt {
+-    std::vector<int> toks;      // tokens covered by the state (size == pos)
+-    std::vector<uint8_t> blob;  // per GDP layer: q_conv, k_conv, v_conv, ssm
+-    std::vector<NcxImgSig> imgs;  // complete images whose [IMG] placeholders lie inside toks
+-    uint64_t used = 0;
+-    // MTP drafter state (sp-draft): its K/V cells are positional like the trunk KV (cell j = token j+1 paired with the hidden of j), so a
+-    // checkpoint only needs the hidden of its last token. mtp_ok == the MTP cells cover exactly [0, toks.size()-1) when it was saved.
+-    bool mtp_ok = false;
+-    std::vector<uint16_t> hprev;
+-    // a boundary checkpoint of the shared header (--boundary-ckpts: before [MODEL_SETTINGS] / at the first [INST]): the LRU of
+-    // add_ckpt and the restore trim take unpinned checkpoints first, a park keeps the longest pinned one right after its end
+-    bool pin = false;
+-};
+-
+ static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
+ 
+ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+@@ -117,31 +84,6 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
+     e.pos = (int)c.toks.size();
+ }
+ 
+-static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
+-    size_t n = std::min(std::min(a.size(), b.size()), lim), i = 0;
+-    while (i < n && a[i] == b[i]) ++i;
+-    return i;
+-}
+-
+-// Opt-in host-RAM conversation parking (--conversation-cache-mib): snapshots all live GDP recurrent checkpoints
+-// (NcxCkpt) and the 8 DSA attention KV layers [0, saved_len) + Fast Partial-MTP INT8 ring so switching chats
+-// restores any matching checkpoint prefix over PCIe instead of re-prefilling from token 0.
+-struct NcxParkedConv {
+-    std::vector<int> toks;
+-    std::vector<NcxImgSig> imgs;
+-    std::vector<NcxCkpt> ckpts;
+-    std::vector<uint8_t> dsa_kv;  // per DSA layer: kc [saved_len, kv_rb], vc [saved_len, kv_rb], ikc [saved_len, IDX_HD * 2]
+-    std::vector<uint8_t> mtp_ring;  // Fast Partial-MTP bounded INT8 KV ring (kc_i8, vc_i8, ks_f32, vs_f32)
+-    int saved_len = 0;
+-    int mtp_mpos = 0, mtp_mpos_lo = 0, mtp_ring_max = 0, mtp_w = 0;
+-    uint64_t used = 0;
+-    size_t total_bytes() const {
+-        size_t bytes = dsa_kv.size() + mtp_ring.size() + toks.size() * sizeof(int);
+-        for (const auto& c : ckpts) bytes += c.blob.size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
+-        return bytes;
+-    }
+-};
+-
+ static size_t ncx_dsa_kv_layer_bytes(const Engine& e, int len) {
+     const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
+     return (size_t)len * (2 * kv_rb + (size_t)IDX_HD * 2);
+@@ -376,7 +318,7 @@ static std::string ncx_pct_decode(const std::string& s) {
+ 
+ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
+                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024, int conv_min_free_mib = 1024,
+-                         bool boundary_ckpts = false) {
++                         bool boundary_ckpts = false, NcxConvTier* tier = nullptr, int tier_min_gain = 2048, bool tier_save_on_exit = false) {
+     struct Q {
+         std::mutex mu;
+         std::condition_variable cv;
+@@ -430,13 +372,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         conv_min_free_mib = std::max(0, conv_min_free_mib);
+     }
+     // the conversation_cache_* keys feed serve's Monitor card (server_parts/engines.py conversation_cache_view, conversation_slots);
+-    // conversation_tier=0: no SSD tier in this build of the cache
++    // conversation_tier=1: parked conversations that leave the RAM cache go to the SSD tier (NCX_CONV_TIER_DIR, ncx_convtier.hpp)
++    if (tier && (!conv_on || !tier->on())) tier = nullptr;
+     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
+                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d "
+-                "conversation_cache_min_tokens=%d conversation_cache_min_free_mib=%d conversation_tier=0\n",
++                "conversation_cache_min_tokens=%d conversation_cache_min_free_mib=%d conversation_tier=%d\n",
+                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
+                 (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0, conv_on ? conv_cache_mib : 0,
+-                conv_on ? conv_cache_slots : 0, conv_on ? conv_min_tokens : 0, conv_on ? conv_min_free_mib : 0);
++                conv_on ? conv_cache_slots : 0, conv_on ? conv_min_tokens : 0, conv_on ? conv_min_free_mib : 0, tier ? 1 : 0);
+     std::printf("READY %d stop\n", e.max_ctx);
+     std::fflush(stdout);
+ 
+@@ -479,11 +422,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         }
+         return acc == n10;
+     };
+-    // The least recently used parked conversation other than `protect` leaves; returns its bytes (0: none may go).  `spill` is the
+-    // SSD tier's hook (step 3: hand the victim to the writer instead of dropping it).  The RAM gate passes false: a spilled entry
+-    // gives its RAM back only once written, which the gate's progress check would read as no progress (critique B4).
++    // The least recently used parked conversation other than `protect` leaves; returns its bytes (0: none may go).  `spill`: it goes
++    // to the SSD tier (228m make_room -> drop_oldest(spill=true) -> EvictSink), whose writer frees it once written, or at once when a
++    // file already holds it / it is too short / the day's budget is used up.
+     auto evict_one = [&](const NcxParkedConv* protect, bool spill) -> size_t {
+-        (void)spill;
+         size_t victim = parked.size();
+         for (size_t i = 0; i < parked.size(); ++i) {
+             if (parked[i].get() == protect) continue;
+@@ -492,10 +434,19 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         if (victim == parked.size()) return 0;
+         const size_t b = parked[victim]->total_bytes();
+         parked_bytes -= b;
++        if (spill && tier) (void)tier->evicted(std::move(parked[victim]));
+         parked.erase(parked.begin() + (long)victim);
+         ++park_evictions;
+         return b;
+     };
++    // The RAM gates' eviction (critique B4): a state handed to the writer gives its RAM back only once written, which evict_for_ram's
++    // progress check (#5697) would read as no progress, so the gate waits for the writer (228m evict_oldest_ram: spill + drain).
++    // Without the tier it is a plain drop.
++    auto evict_ram = [&](const NcxParkedConv* protect) -> size_t {
++        const size_t b = evict_one(protect, tier != nullptr);
++        if (b && tier) tier->drain();
++        return b;
++    };
+     auto parked_line = [&]() {
+         char buf[96];
+         std::snprintf(buf, sizeof buf, "parked=%zu bytes=%zu", parked.size(), parked_bytes);
+@@ -543,12 +494,36 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             std::fprintf(stderr, "[ncx] conversation cache: dropped %zu superseded parked conversation%s (an earlier state of this one); %s\n",
+                          superseded, superseded == 1 ? "" : "s", parked_line().c_str());
+         const size_t need = ncx_park_need_bytes(e, e.pos, live, cur_imgs, cks, park_ckpts);
++        // A conversation the RAM cache cannot take (larger than the whole budget, or every slot held by the conversation being
++        // restored) goes straight to the tier when the writer would take it and the RAM floor leaves room for its copy until it is
++        // written (228m spills such a conversation the same way, through make_room).  true: handled (written, or a file holds it).
++        auto park_to_tier = [&](const char* reason) -> bool {
++            if (!tier) return false;
++            const std::vector<int> cur(live.begin(), live.begin() + (long)len);
++            const NcxConvTier::Took t = tier->would_take(cur, cur_imgs, need);
++            if (t == NcxConvTier::Took::kept) return true;
++            if (t != NcxConvTier::Took::queued || ncx_host_park_avail_bytes() < (double)need + (double)conv_floor_bytes) return false;
++            try {
++                std::unique_ptr<NcxParkedConv> p(new NcxParkedConv());
++                ncx_park_save(e, *p, live, cur_imgs, cks, park_ckpts);
++                std::fprintf(stderr, "[ncx] conversation tier: %d tokens (%zu MiB, %s) handed to the writer\n", (int)len, need >> 20, reason);
++                (void)tier->evicted(std::move(p));
++            } catch (const std::bad_alloc&) {
++                CK(cudaStreamSynchronize(e.st));
++                std::fprintf(stderr, "[ncx] conversation cache: allocation failed; skip parking\n");
++            }
++            return true;
++        };
+         if (need > conv_cache_bytes) {
++            if (park_to_tier("larger than the RAM cache")) return;
+             std::fprintf(stderr, "[ncx] conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n", need >> 20);
+             return;
+         }
+         while ((int)parked.size() >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
+-            if (evict_one(protect, true) == 0) return;
++            if (evict_one(protect, true) == 0) {
++                (void)park_to_tier("the RAM cache's slots are held by the conversation being restored");
++                return;
++            }
+         }
+         // The physical-RAM gate (228m generate.cpp park path, --conversation-cache-min-free-mib): the snapshot has to fit beside the
+         // floor in the RAM and the commit room that are free now (ncx_host_park_avail_bytes).  The budget above only balances the
+@@ -565,7 +540,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         for (const auto& pp : parked) if (pp.get() != protect) { evictable += pp->total_bytes(); ++evictable_n; }
+         const strata::core::EvictForRam r = strata::core::evict_for_ram(
+             admit, [&]() { return ram_avail > 0 ? std::optional<uint64_t>((uint64_t)ram_avail) : std::nullopt; },
+-            [&]() { return evict_one(protect, false); }, (size_t)conv_cache_slots, (uint64_t)need + conv_floor_bytes, (uint64_t)evictable);
++            [&]() { return evict_ram(protect); }, (size_t)conv_cache_slots, (uint64_t)need + conv_floor_bytes, (uint64_t)evictable);
+         if (!r.fits) {
+             char note[200] = "";
+             if (r.cannot_help)
+@@ -713,6 +688,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         const NcxCkpt* best = nullptr;
+         NcxParkedConv* best_parked = nullptr;
+         const NcxCkpt* best_parked_ckpt = nullptr;
++        std::unique_ptr<NcxParkedConv> tier_once;  // a tier state larger than the RAM cache, restored by this request only
++        bool from_tier = false;
+         const bool has_img = !image_paths.empty();
+         e.img_active = false;
+         std::vector<uint64_t> req_img_h, req_img_b;
+@@ -749,6 +726,99 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                     }
+                 }
+             }
++            if (tier) {
++                // The SSD tier: when one of its files starts the prompt longer than every RAM source by at least tier_min_gain tokens
++                // (228m STRATA_CONV_TIER_MIN_GAIN), it is read back into the RAM cache and restored like any parked conversation; it
++                // stays parked there as a borrow donor (228m never borrows from a tier image), its file stays on disk.
++                const size_t have = std::max(best ? best->toks.size() : (size_t)0, best_parked_ckpt ? best_parked_ckpt->toks.size() : (size_t)0);
++                const NcxConvTier::Match tm = tier->best(ids, req_img_h, req_img_b);
++                if (tm.key && tm.tokens > have + (size_t)std::max(0, tier_min_gain)) {
++                    const double tl0 = now_s();
++                    size_t ram_first_n = 0;
++                    std::string why;
++                    bool room = true;
++                    if (!tm.queued) {
++                        // RAM first (228m generate.cpp, our conv-tier-ram-spill rule): the file's bytes have to fit above the floor before
++                        // it is read; parked conversations make room oldest first (written to the tier unless a file holds them), the
++                        // file is pinned meanwhile so the writer's cap sweep cannot take it
++                        double ram_avail = 0;
++                        auto admit = [&]() {
++                            ram_avail = ncx_host_park_avail_bytes();
++                            return strata::core::conversation_memory_admit(ram_avail > 0 ? std::optional<uint64_t>((uint64_t)ram_avail) : std::nullopt,
++                                                                           tm.bytes, conv_floor_bytes);
++                        };
++                        if (!admit()) {
++                            size_t evictable = 0;
++                            for (const auto& pp : parked) evictable += pp->total_bytes();
++                            tier->hold(tm.key);
++                            const strata::core::EvictForRam r = strata::core::evict_for_ram(
++                                admit, [&]() { return ram_avail > 0 ? std::optional<uint64_t>((uint64_t)ram_avail) : std::nullopt; },
++                                [&]() { return evict_ram(nullptr); }, (size_t)conv_cache_slots, tm.bytes + conv_floor_bytes, (uint64_t)evictable);
++                            tier->release(tm.key);
++                            room = r.fits;
++                            ram_first_n = r.evicted;
++                            if (!room) {
++                                char b[160];
++                                std::snprintf(b, sizeof b, "physical RAM: %llu MiB plus %d MiB floor, %.0f MiB available after %zu evicted",
++                                              (unsigned long long)(tm.bytes >> 20), conv_min_free_mib, ram_avail / 1048576.0, r.evicted);
++                                why = b;
++                            }
++                            // the eviction may have dropped the RAM match found above
++                            best_parked = nullptr;
++                            best_parked_ckpt = nullptr;
++                            for (auto& pp : parked)
++                                for (auto& c : pp->ckpts) {
++                                    const size_t pc = c.toks.size();
++                                    if (pc >= ids.size() || ncx_lcp(c.toks, ids, pc) < pc || !ncx_imgs_prefix_match(c.imgs, req_img_h, req_img_b)) continue;
++                                    if (!best_parked_ckpt || pc > best_parked_ckpt->toks.size()) { best_parked = pp.get(); best_parked_ckpt = &c; }
++                                }
++                        }
++                    }
++                    std::unique_ptr<NcxParkedConv> lp;
++                    const double tl1 = now_s();
++                    if (room) lp = tier->load(tm.key, why);
++                    // the state must fit this engine (the identity pins build, packs and KV layout; this is the last guard)
++                    const NcxCkpt* lc = nullptr;
++                    if (lp) {
++                        size_t n_dsa = 0, n_gdp = 0;
++                        for (const auto& l : e.L) { n_dsa += (l.mixer == 2); n_gdp += (l.mixer == 1); }
++                        bool fit = lp->saved_len == (int)lp->toks.size() && lp->dsa_kv.size() == n_dsa * ncx_dsa_kv_layer_bytes(e, lp->saved_len) &&
++                                   (lp->mtp_ring.empty() || (lp->mtp_w == e.mtp.W_mtp && lp->mtp_ring.size() == ncx_mtp_ring_bytes(e)));
++                        for (const auto& c : lp->ckpts) {
++                            fit = fit && c.blob.size() == ncx_ckpt_layer_bytes() * n_gdp && (c.hprev.empty() || c.hprev.size() == (size_t)H);
++                            if (c.toks.size() == tm.tokens && c.toks.size() < ids.size() && ncx_lcp(c.toks, ids, c.toks.size()) == c.toks.size() &&
++                                ncx_imgs_prefix_match(c.imgs, req_img_h, req_img_b))
++                                lc = &c;
++                        }
++                        if (!fit || !lc) { why = !fit ? "its state does not fit this engine" : "no matching checkpoint"; lp.reset(); lc = nullptr; }
++                    }
++                    if (lp) {
++                        const size_t lb = lp->total_bytes();
++                        const double load_ms = (now_s() - tl1) * 1000.0;
++                        NcxParkedConv* lpp = lp.get();
++                        if (lb <= conv_cache_bytes) {
++                            while ((int)parked.size() >= conv_cache_slots || parked_bytes + lb > conv_cache_bytes)
++                                if (evict_one(nullptr, true) == 0) break;
++                            lp->used = ++park_clock;
++                            parked_bytes += lb;
++                            parked.push_back(std::move(lp));
++                        } else {
++                            tier_once = std::move(lp);  // larger than the RAM cache: used for this request only
++                        }
++                        best_parked = lpp;
++                        best_parked_ckpt = lc;
++                        from_tier = true;
++                        char rf[96] = "";
++                        if (ram_first_n)
++                            std::snprintf(rf, sizeof rf, "; RAM first: %zu parked evicted in %.1f ms", ram_first_n, (tl1 - tl0) * 1000.0);
++                        std::fprintf(stderr, "[ncx] conversation tier: loaded %zu tokens (%zu ckpts, %.1f MiB%s) from disk in %.1f ms, resume at %zu%s%s\n",
++                                     lpp->toks.size(), lpp->ckpts.size(), lb / 1048576.0, tm.queued ? ", still queued: taken back from RAM" : "", load_ms,
++                                     tm.tokens, rf, tier_once ? " (larger than the RAM cache: not kept parked)" : "");
++                    } else {
++                        std::fprintf(stderr, "[ncx] conversation tier: not loaded (%zu tokens): %s\n", tm.tokens, why.c_str());
++                    }
++                }
++            }
+         }
+         const bool use_parked = best_parked && best_parked_ckpt && (!best || best_parked_ckpt->toks.size() > best->toks.size());
+         const NcxCkpt* chosen = use_parked ? best_parked_ckpt : best;
+@@ -760,7 +830,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             for (const auto& c : cks)
+                 cs += " " + std::to_string(c.toks.size()) + (c.pin ? "*" : "") + ":" + std::to_string(ncx_lcp(c.toks, ids, c.toks.size()));
+             std::fprintf(stderr, "[ncx] prefix: prompt %zu, live %zu (common %zu), resume %zu%s; checkpoints len:common%s\n", ids.size(), live.size(),
+-                         ncx_lcp(live, ids, live.size()), chosen_pc, use_parked ? " (parked)" : "", cs.c_str());
++                         ncx_lcp(live, ids, live.size()), chosen_pc, use_parked ? (from_tier ? " (tier)" : " (parked)") : "", cs.c_str());
+         }
+         std::vector<NcxImgSig> new_live_imgs;
+         bool has_new_img_tokens = false;
+@@ -1060,6 +1130,24 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                          gen_cnt, tg_ms);
+         std::fflush(stdout);
+     }
++    if (tier && tier_save_on_exit) {
++        // NCX_CONV_TIER_SAVE_ON_EXIT: at QUIT the live conversation is parked and every parked one is handed to the writer, for at most
++        // 15 s (serve waits 20 s after QUIT, server.py).  Stop-All kills the engine without QUIT (critique B2): nothing is saved then.
++        const double tq = now_s();
++        park_live();
++        size_t handed = 0;
++        for (auto& pp : parked) {
++            const double left = 15.0 - (now_s() - tq);
++            if (left <= 0) break;
++            if (tier->would_take(pp->toks, pp->imgs, pp->total_bytes()) == NcxConvTier::Took::busy) tier->drain(left);
++            handed += tier->evicted(std::move(pp)) == NcxConvTier::Took::queued;
++        }
++        parked.clear();
++        parked_bytes = 0;
++        const bool done = tier->drain(std::max(0.5, 15.0 - (now_s() - tq)));
++        std::fprintf(stderr, "[ncx] conversation tier: saved %zu parked conversation%s at exit in %.1f s%s; %s\n", handed, handed == 1 ? "" : "s",
++                     now_s() - tq, done ? "" : " (the writer was still busy)", tier->status().c_str());
++    }
+     rd.detach();
+     return 0;
+ }
+-- 
+2.42.0.windows.2
+

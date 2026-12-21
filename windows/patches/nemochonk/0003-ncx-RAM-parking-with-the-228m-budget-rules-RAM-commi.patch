@@ -1,0 +1,648 @@
+From 3b8fa322ed474f0b5b936ff283eb2d52e1ea4b93 Mon Sep 17 00:00:00 2001
+From: havok2-htwo <65780686+havok2-htwo@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:24:11 +0100
+Subject: [PATCH 3/7] ncx: RAM parking with the 228m budget rules (RAM/commit
+ floor, thin checkpoints, earlier-turn supersede)
+
+- --conversation-cache-min-free-mib (default 1024): the physical-RAM gate of a park, ported from 228m
+  (generate.cpp park path) through the shared evict_for_ram loop of conversation_memory.hpp (#5697 no-progress
+  stop, #2253 cannot_help); the reading is min(ullAvailPhys, ullAvailPageFile) on Windows (commit is the hard limit).
+- A park keeps NCX_PARK_CKPTS checkpoints (default 3: the end, the newest below it, the largest 4096 multiple;
+  0 = all, as before): a 32K-token conversation parks in 392 MiB instead of ~650 MiB.
+- An earlier turn of the same chat is superseded even though the next prompt renders the answer opening
+  differently (NCX_PARK_SUPERSEDE_TAIL, default 8; 228m superseded_by_prefix).
+- A parked restore keeps the expert heat (Engine::reset(keep_heat); NCX_PARK_KEEP_HEAT=0 restores the old reset).
+- Host buffers are allocated before any D2H copy is queued (ncx_ckpt_save, ncx_park_save); bad_alloc while
+  parking skips the park, while copying restored checkpoints keeps the ones copied.
+- Log lines in the engine format 'conversation cache: parked|restored N tokens ...; parked=P bytes=B evictions=E',
+  'dropped N superseded', 'skip parking (...)', which serve's ConvCacheLog reads (test_conv_cache_ncx_log.py).
+- INFO: conversation_cache_mib/_slots/_min_tokens/_min_free_mib, conversation_tier=0.
+- NCX_PREFIX_DEBUG=1: one line per request with the prompt's common prefix with live and each checkpoint.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/nemochonk/ncx/ncx_main.cu      |  31 ++-
+ engine/src/nemochonk/ncx/ncx_serve.inc    | 302 ++++++++++++++++------
+ terminal/serve/test_conv_cache_ncx_log.py |  53 ++++
+ 3 files changed, 306 insertions(+), 80 deletions(-)
+ create mode 100644 terminal/serve/test_conv_cache_ncx_log.py
+
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 03344231e..a4883a269 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -20,6 +20,7 @@
+ #include "ncx_peer.hpp"
+ #include "ncx_vision.hpp"
+ #include "nc_pdl.cuh"
++#include "strata/core/conversation_memory.hpp"  // evict_for_ram: the conversation-cache RAM gate (header-only template)
+ 
+ #ifndef NCX_VERSION
+ #define NCX_VERSION "0.2.35-ncx"
+@@ -89,6 +90,18 @@ static double ncx_host_avail_bytes() {
+     if (!GlobalMemoryStatusEx(&ms)) return 0.0;
+     return (double)ms.ullAvailPhys;
+ }
++// The room a conversation-cache park may still take: the smaller of the available physical RAM and the commit room
++// (ullAvailPageFile = commit limit - commit charge).  On Windows the commit limit is the hard one: a park that fits in
++// physical RAM but not under the commit limit fails its allocation (bad_alloc) instead of paging.  phys/commit: the two
++// figures for the log line (bytes).  0 when the reading failed.
++static double ncx_host_park_avail_bytes(double* phys = nullptr, double* commit = nullptr) {
++    MEMORYSTATUSEX ms;
++    ms.dwLength = sizeof ms;
++    if (!GlobalMemoryStatusEx(&ms)) { if (phys) *phys = 0; if (commit) *commit = 0; return 0.0; }
++    if (phys) *phys = (double)ms.ullAvailPhys;
++    if (commit) *commit = (double)ms.ullAvailPageFile;
++    return (double)std::min(ms.ullAvailPhys, ms.ullAvailPageFile);
++}
+ static void ncx_prefetch_mmap(const void* ptr, size_t bytes) {
+     if (!ptr || !bytes) return;
+     struct RangeEntry { void* addr; SIZE_T size; };
+@@ -153,6 +166,12 @@ static double ncx_host_avail_bytes() {
+     }
+     return avail;
+ }
++static double ncx_host_park_avail_bytes(double* phys = nullptr, double* commit = nullptr) {
++    const double a = ncx_host_avail_bytes();
++    if (phys) *phys = a;
++    if (commit) *commit = a;
++    return a;
++}
+ #endif
+ 
+ // cudaMemGetInfo, made right for unified memory (nc-spark lane). On the GB10 (DGX Spark) the GPU's "free" memory is the system's
+@@ -1441,7 +1460,9 @@ struct Engine {
+     void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
+     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
+     void logits(int row0, int n);
+-    void reset();
++    // keep_heat: keep the expert heat.  A parked conversation's restore is a switch of chats, not a new workload: the heat that
++    // placed the hot experts stays valid, and the prior it would be reset to forgets the promotions of the last requests.
++    void reset(bool keep_heat = false);
+ };
+ 
+ bool Engine::load(const std::string& path, int ctx, int tmax) {
+@@ -3810,12 +3831,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+     if (!peer) ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+ }
+ 
+-void Engine::reset() {
++void Engine::reset(bool keep_heat) {
+     if (pp_on) pp_end();
+     pos = 0;
+     if (stc) CK(cudaStreamSynchronize(stc));
+     std::fill(promo_pending.begin(), promo_pending.end(), 0);
+-    if (!tier.heat.empty()) {
++    if (!tier.heat.empty() && !keep_heat) {
+         for (size_t i = 0; i < tier.heat.size(); ++i)
+             tier.heat[i] = std::min(2.0f, std::max(0.05f, pack.experts[i].p_hit * 25.0f));
+         heat_rows = 0;
+@@ -4568,6 +4589,7 @@ int main(int argc, char** argv) {
+     }
+     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
+     int conv_cache_mib_arg = 0, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;
++    int conv_cache_min_free_mib_arg = 1024;  // the physical-RAM floor of a park (228m --conversation-cache-min-free-mib)
+     std::string predict_arg;
+     int spec_arg = -1;
+     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
+@@ -4624,6 +4646,7 @@ int main(int argc, char** argv) {
+         else if (a == "--conversation-cache-mib") conv_cache_mib_arg = std::atoi(nx().c_str());
+         else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
+         else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
++        else if (a == "--conversation-cache-min-free-mib") conv_cache_min_free_mib_arg = std::max(0, std::atoi(nx().c_str()));
+         else if (a == "--vision") vision_pack = nx();
+         else if (a == "--vision-mode") vision_mode = nx();
+         else if (a == "--image") image_path = nx();
+@@ -4766,7 +4789,7 @@ int main(int argc, char** argv) {
+         if (g_serve_spec) gdp_hist_setup(e);
+         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
+         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
+-                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
++                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, conv_cache_min_free_mib_arg);
+     }
+     if (cmd == "image") {
+         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index 1125923cf..654a20d28 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -73,11 +73,16 @@ struct NcxCkpt {
+ static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
+ 
+ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+-    c.blob.resize(ncx_ckpt_layer_bytes() * 32);
++    // Every host buffer is sized before the first copy is queued: a bad_alloc (a park at the RAM / commit limit) then leaves
++    // no device-to-host copy in flight into memory that the unwinding frees.
++    size_t n_gdp = 0;
++    for (const auto& l : e.L) if (l.mixer == 1) ++n_gdp;
++    c.blob.resize(ncx_ckpt_layer_bytes() * n_gdp);
++    c.mtp_ok = e.mtp.loaded && e.mtp.mpos == e.pos - 1 && e.mtp.mpos >= 0;
++    if (c.mtp_ok) c.hprev.resize((size_t)H); else c.hprev.clear();
+     size_t off = 0;
+     for (auto& l : e.L) {
+         if (l.mixer != 1) continue;
+-        if (off + ncx_ckpt_layer_bytes() > c.blob.size()) c.blob.resize(off + ncx_ckpt_layer_bytes());
+         uint8_t* b = c.blob.data() + off;
+         CK(cudaMemcpyAsync(b, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
+         CK(cudaMemcpyAsync(b + (size_t)DQ * 6, l.gdp.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
+@@ -85,12 +90,7 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+         CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
+         off += ncx_ckpt_layer_bytes();
+     }
+-    c.blob.resize(off);
+-    c.mtp_ok = e.mtp.loaded && e.mtp.mpos == e.pos - 1 && e.mtp.mpos >= 0;
+-    if (c.mtp_ok) {
+-        c.hprev.resize((size_t)H);
+-        CK(cudaMemcpyAsync(c.hprev.data(), e.mtp.h_prev, (size_t)H * 2, cudaMemcpyDeviceToHost, e.st));
+-    } else c.hprev.clear();
++    if (c.mtp_ok) CK(cudaMemcpyAsync(c.hprev.data(), e.mtp.h_prev, (size_t)H * 2, cudaMemcpyDeviceToHost, e.st));
+     CK(cudaStreamSynchronize(e.st));
+ }
+ 
+@@ -149,18 +149,61 @@ static size_t ncx_mtp_ring_bytes(const Engine& e) {
+     return (size_t)e.mtp.W_mtp * ((size_t)ATT_HD * 2 + 8);
+ }
+ 
++// Which live checkpoints a park keeps.  A parked conversation used to be mostly checkpoints: every valid one, up to --max-ckpts 12 at
++// 27.1 MiB each, next to 10 KiB of KV per token (a 10-turn chat ~300 MiB, 32K tokens ~650 MiB).  `max_keep` > 0 thins them (NCX_PARK_CKPTS,
++// default 3): the end of the conversation (park_save adds a fresh one when there is none, and it counts), then the newest one below it
++// (the end of the last prompt: the next turn resumes there when the client does not send the reasoning back), then the largest multiple
++// of 4096 (an edited or regenerated last message), then the rest longest first.  `max_keep` <= 0 keeps every valid one (the upstream rule).
++// Valid = at least 16 tokens, a prefix of the parked tokens and images.  Returns indexes into `cks` in their order; `has_end` says
++// whether the end checkpoint is among them.
++static std::vector<size_t> ncx_park_pick_ckpts(const std::vector<NcxCkpt>& cks, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
++                                               int len, int max_keep, bool& has_end) {
++    std::vector<size_t> valid;
++    has_end = false;
++    for (size_t i = 0; i < cks.size(); ++i) {
++        const NcxCkpt& c = cks[i];
++        if (c.toks.size() < 16 || c.toks.size() > (size_t)len) continue;
++        if (ncx_lcp(c.toks, live, c.toks.size()) < c.toks.size() || !ncx_imgs_match_live(c.imgs, live_imgs)) continue;
++        valid.push_back(i);
++        if (c.toks.size() == (size_t)len) has_end = true;
++    }
++    if (max_keep <= 0 || (int)valid.size() + (has_end ? 0 : 1) <= max_keep) return valid;
++    std::vector<size_t> by_len(valid);
++    std::sort(by_len.begin(), by_len.end(), [&](size_t a, size_t b) { return cks[a].toks.size() > cks[b].toks.size(); });
++    std::vector<size_t> keep;
++    auto take = [&](size_t i) { if (std::find(keep.begin(), keep.end(), i) == keep.end()) keep.push_back(i); };
++    size_t k0 = 0;
++    if (has_end) take(by_len[k0++]);                     // the end (the longest valid one is the end when there is one)
++    const size_t room = (size_t)std::max(1, max_keep) - 1;  // the end's place is taken either way (a fresh one when missing)
++    size_t others = 0;
++    if (k0 < by_len.size() && others < room) { take(by_len[k0]); ++others; }  // the newest below the end
++    for (size_t j = k0; j < by_len.size() && others < room; ++j) {
++        if (cks[by_len[j]].toks.size() % 4096 == 0) {
++            const size_t before = keep.size();
++            take(by_len[j]);
++            if (keep.size() > before) ++others;
++            break;
++        }
++    }
++    for (size_t j = k0; j < by_len.size() && others < room; ++j) {
++        const size_t before = keep.size();
++        take(by_len[j]);
++        if (keep.size() > before) ++others;
++    }
++    std::sort(keep.begin(), keep.end());
++    return keep;
++}
++
+ static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
+-                                  const std::vector<NcxCkpt>& cks) {
++                                  const std::vector<NcxCkpt>& cks, int max_keep) {
+     size_t n_dsa = 0;
+     for (const auto& l : e.L) if (l.mixer == 2) ++n_dsa;
+     size_t bytes = n_dsa * ncx_dsa_kv_layer_bytes(e, len) + (size_t)len * sizeof(int);
+     bool has_end = false;
+     bool need_mtp = false;
+-    for (const auto& c : cks) {
+-        if (c.toks.size() < 16 || c.toks.size() > (size_t)len) continue;
+-        if (ncx_lcp(c.toks, live, c.toks.size()) < c.toks.size() || !ncx_imgs_match_live(c.imgs, live_imgs)) continue;
++    for (size_t i : ncx_park_pick_ckpts(cks, live, live_imgs, len, max_keep, has_end)) {
++        const NcxCkpt& c = cks[i];
+         bytes += c.blob.size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
+-        if (c.toks.size() == (size_t)len) has_end = true;
+         if (c.mtp_ok) need_mtp = true;
+     }
+     const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1;
+@@ -172,27 +215,19 @@ static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<in
+     return bytes;
+ }
+ 
++// May throw std::bad_alloc: every host buffer is allocated before the first copy is queued (and the end checkpoint's own copies are
++// finished before the KV buffers are touched), so a throw leaves no copy in flight; the caller drops `p`.
+ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
+-                          const std::vector<NcxCkpt>& cks) {
++                          const std::vector<NcxCkpt>& cks, int max_keep) {
+     const int len = e.pos;
+     p.saved_len = len;
+     p.toks.assign(live.begin(), live.begin() + len);
+     p.imgs = live_imgs;
+     p.ckpts.clear();
+     bool has_end = false;
+-    for (const auto& c : cks) {
+-        if (c.toks.size() < 16 || c.toks.size() > (size_t)len) continue;
+-        if (ncx_lcp(c.toks, p.toks, c.toks.size()) < c.toks.size() || !ncx_imgs_match_live(c.imgs, live_imgs)) continue;
+-        p.ckpts.push_back(c);
+-        if (c.toks.size() == (size_t)len) has_end = true;
+-    }
+-    if (!has_end) {
+-        NcxCkpt end_c;
+-        end_c.toks = p.toks;
+-        end_c.imgs = live_imgs;
+-        ncx_ckpt_save(e, end_c);
+-        p.ckpts.push_back(std::move(end_c));
+-    }
++    const std::vector<size_t> keep = ncx_park_pick_ckpts(cks, p.toks, live_imgs, len, max_keep, has_end);
++    p.ckpts.reserve(keep.size() + 1);  // the fresh end checkpoint's push_back below cannot reallocate (throw) after its copy
++    for (size_t i : keep) p.ckpts.push_back(cks[i]);
+     size_t n_dsa = 0;
+     for (const auto& l : e.L) if (l.mixer == 2) ++n_dsa;
+     const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
+@@ -201,6 +236,24 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
+     const size_t ikc_b = (size_t)len * IDX_HD * 2;
+     const size_t lb = kc_b + vc_b + ikc_b;
+     p.dsa_kv.resize(n_dsa * lb);
++    const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1 && e.mtp.kc_i8 != nullptr;
++    // a fresh end checkpoint is mtp_ok exactly when mtp_valid holds (ncx_ckpt_save's rule, with the ring allocated)
++    bool any_mtp = mtp_valid && !has_end;
++    if (mtp_valid) for (const auto& c : p.ckpts) if (c.mtp_ok) { any_mtp = true; break; }
++    const size_t mtp_kb = (size_t)e.mtp.W_mtp * ATT_HD;
++    const size_t mtp_sb = (size_t)e.mtp.W_mtp * sizeof(float);
++    if (mtp_valid && any_mtp) p.mtp_ring.resize(2 * mtp_kb + 2 * mtp_sb);
++    else p.mtp_ring.clear();
++    if (!has_end) {
++        NcxCkpt end_c;
++        end_c.toks = p.toks;
++        end_c.imgs = live_imgs;
++        ncx_ckpt_save(e, end_c);  // allocates first, synchronizes at its end
++        p.ckpts.push_back(std::move(end_c));
++    }
++    if (!mtp_valid) {
++        for (auto& c : p.ckpts) { c.mtp_ok = false; c.hprev.clear(); }
++    }
+     size_t off = 0;
+     for (const auto& l : e.L) {
+         if (l.mixer != 2) continue;
+@@ -210,35 +263,26 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
+         CK(cudaMemcpyAsync(b + kc_b + vc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));
+         off += lb;
+     }
+-    const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1 && e.mtp.kc_i8 != nullptr;
+-    bool any_mtp = false;
+-    if (mtp_valid) {
+-        for (const auto& c : p.ckpts) if (c.mtp_ok) { any_mtp = true; break; }
+-    } else {
+-        for (auto& c : p.ckpts) { c.mtp_ok = false; c.hprev.clear(); }
+-    }
+     if (mtp_valid && any_mtp) {
+         p.mtp_mpos = e.mtp.mpos;
+         p.mtp_mpos_lo = e.mtp.mpos_lo;
+         p.mtp_ring_max = e.mtp.ring_max_written;
+         p.mtp_w = e.mtp.W_mtp;
+-        const size_t kb = (size_t)p.mtp_w * ATT_HD;
+-        const size_t sb = (size_t)p.mtp_w * sizeof(float);
+-        p.mtp_ring.resize(2 * kb + 2 * sb);
++        const size_t kb = mtp_kb;
++        const size_t sb = mtp_sb;
+         CK(cudaMemcpyAsync(p.mtp_ring.data(), e.mtp.kc_i8, kb, cudaMemcpyDeviceToHost, e.st));
+         CK(cudaMemcpyAsync(p.mtp_ring.data() + kb, e.mtp.vc_i8, kb, cudaMemcpyDeviceToHost, e.st));
+         CK(cudaMemcpyAsync(p.mtp_ring.data() + 2 * kb, e.mtp.ks_f32, sb, cudaMemcpyDeviceToHost, e.st));
+         CK(cudaMemcpyAsync(p.mtp_ring.data() + 2 * kb + sb, e.mtp.vs_f32, sb, cudaMemcpyDeviceToHost, e.st));
+     } else {
+-        p.mtp_ring.clear();
+         p.mtp_w = 0;
+     }
+     CK(cudaStreamSynchronize(e.st));
+ }
+ 
+-static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& ck) {
++static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& ck, bool keep_heat) {
+     const int pc = (int)ck.toks.size();
+-    e.reset();
++    e.reset(keep_heat);  // keep_heat (NCX_PARK_KEEP_HEAT, default on): a switch of chats keeps the expert heat (critique C6)
+     e.mtp.reset_ring(0);
+     if (e.kv_elastic) {
+         if (!e.ensure_kv_for(pc)) { std::fprintf(stderr, "elastic KV: out of memory restoring %d tokens\n", pc); std::exit(5); }
+@@ -318,7 +362,7 @@ static std::string ncx_pct_decode(const std::string& s) {
+ }
+ 
+ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
+-                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
++                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024, int conv_min_free_mib = 1024) {
+     struct Q {
+         std::mutex mu;
+         std::condition_variable cv;
+@@ -346,10 +390,27 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
+         q.cv.notify_all();
+     });
++    const bool conv_on = prefix_cache && conv_cache_mib > 0;
++    // NCX_PARK_CKPTS: checkpoints a park keeps (ncx_park_pick_ckpts; 0 = all, the upstream rule).  NCX_PARK_KEEP_HEAT=0: a parked
++    // restore resets the expert heat as before.
++    const int park_ckpts = std::getenv("NCX_PARK_CKPTS") ? std::atoi(std::getenv("NCX_PARK_CKPTS")) : 3;
++    const bool park_keep_heat = !std::getenv("NCX_PARK_KEEP_HEAT") || std::atoi(std::getenv("NCX_PARK_KEEP_HEAT")) != 0;
++    // NCX_PARK_SUPERSEDE_TAIL: how many tokens at the end of a parked turn's last prompt may differ from the outgoing conversation for
++    // the park to replace it as an earlier turn (park_live earlier_turn; 0 = strict prefixes only, the upstream rule)
++    const int supersede_tail = std::getenv("NCX_PARK_SUPERSEDE_TAIL") ? std::atoi(std::getenv("NCX_PARK_SUPERSEDE_TAIL")) : 8;
++    if (conv_on) {
++        conv_cache_slots = std::max(1, conv_cache_slots);
++        conv_min_tokens = std::max(16, conv_min_tokens);
++        conv_min_free_mib = std::max(0, conv_min_free_mib);
++    }
++    // the conversation_cache_* keys feed serve's Monitor card (server_parts/engines.py conversation_cache_view, conversation_slots);
++    // conversation_tier=0: no SSD tier in this build of the cache
+     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
+-                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
++                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d "
++                "conversation_cache_min_tokens=%d conversation_cache_min_free_mib=%d conversation_tier=0\n",
+                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
+-                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
++                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0, conv_on ? conv_cache_mib : 0,
++                conv_on ? conv_cache_slots : 0, conv_on ? conv_min_tokens : 0, conv_on ? conv_min_free_mib : 0);
+     std::printf("READY %d stop\n", e.max_ctx);
+     std::fflush(stdout);
+ 
+@@ -357,14 +418,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+     std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
+     std::vector<NcxImgSig> live_imgs;  // complete images represented in live KV
+     uint64_t clock = 0;
+-    const bool conv_on = prefix_cache && conv_cache_mib > 0;
+     if (conv_on) {
+-        conv_cache_slots = std::max(1, conv_cache_slots);
+-        conv_min_tokens = std::max(16, conv_min_tokens);
+-        std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
+-                     conv_cache_mib, conv_cache_slots, conv_min_tokens);
++        std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens, RAM floor %d MiB, %d checkpoints per park%s)\n",
++                     conv_cache_mib, conv_cache_slots, conv_min_tokens, conv_min_free_mib, park_ckpts,
++                     park_keep_heat ? ", restore keeps the expert heat" : "");
+     }
+     const size_t conv_cache_bytes = conv_on ? (size_t)conv_cache_mib * 1048576ull : 0ull;
++    const uint64_t conv_floor_bytes = (uint64_t)conv_min_free_mib << 20;
+     std::vector<std::unique_ptr<NcxParkedConv>> parked;
+     size_t parked_bytes = 0;
+     uint64_t park_clock = 0, park_evictions = 0;
+@@ -390,6 +450,28 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         }
+         return acc == n10;
+     };
++    // The least recently used parked conversation other than `protect` leaves; returns its bytes (0: none may go).  `spill` is the
++    // SSD tier's hook (step 3: hand the victim to the writer instead of dropping it).  The RAM gate passes false: a spilled entry
++    // gives its RAM back only once written, which the gate's progress check would read as no progress (critique B4).
++    auto evict_one = [&](const NcxParkedConv* protect, bool spill) -> size_t {
++        (void)spill;
++        size_t victim = parked.size();
++        for (size_t i = 0; i < parked.size(); ++i) {
++            if (parked[i].get() == protect) continue;
++            if (victim == parked.size() || parked[i]->used < parked[victim]->used) victim = i;
++        }
++        if (victim == parked.size()) return 0;
++        const size_t b = parked[victim]->total_bytes();
++        parked_bytes -= b;
++        parked.erase(parked.begin() + (long)victim);
++        ++park_evictions;
++        return b;
++    };
++    auto parked_line = [&]() {
++        char buf[96];
++        std::snprintf(buf, sizeof buf, "parked=%zu bytes=%zu", parked.size(), parked_bytes);
++        return std::string(buf);
++    };
+     auto park_live = [&](const NcxParkedConv* protect = nullptr) {
+         if (!conv_on || e.pos < conv_min_tokens || live.size() < (size_t)e.pos) return;
+         std::vector<NcxImgSig> cur_imgs;
+@@ -402,41 +484,95 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                 return;
+             }
+         }
+-        // Drop any superseded strict-prefix snapshot of the same conversation (never evict `protect`).
++        // An earlier turn of this conversation (228m conversation_cache.hpp superseded_by_prefix: an entry whose deepest checkpoint
++        // starts the outgoing conversation).  A prompt ends in the answer's opening, which the next turn's prompt renders differently
++        // (measured on the Ultra card: a 5867-token prompt and the next turn's share 5865 tokens), so the deepest checkpoint below the
++        // entry's end (the end of its last prompt) may differ from the outgoing tokens in its last `supersede_tail` tokens.
++        auto earlier_turn = [&](const NcxParkedConv& pp) -> bool {
++            if (supersede_tail <= 0) return false;
++            const NcxCkpt* d = nullptr;
++            for (const auto& c : pp.ckpts)
++                if (c.toks.size() < (size_t)pp.saved_len && (!d || c.toks.size() > d->toks.size())) d = &c;
++            if (!d || d->toks.size() >= len) return false;
++            const size_t common = ncx_lcp(d->toks, live, d->toks.size());
++            return common >= (size_t)conv_min_tokens && common + (size_t)supersede_tail >= d->toks.size() && ncx_imgs_match_live(d->imgs, cur_imgs);
++        };
++        // Drop any superseded snapshot of the same conversation: a strict prefix, or an earlier turn (never evict `protect`).
++        size_t superseded = 0;
+         for (size_t i = 0; i < parked.size();) {
+             if (parked[i].get() != protect && parked[i]->toks.size() < len &&
+-                ncx_lcp(parked[i]->toks, live, parked[i]->toks.size()) == parked[i]->toks.size() &&
+-                ncx_imgs_match_live(parked[i]->imgs, cur_imgs)) {
++                ((ncx_lcp(parked[i]->toks, live, parked[i]->toks.size()) == parked[i]->toks.size() &&
++                  ncx_imgs_match_live(parked[i]->imgs, cur_imgs)) || earlier_turn(*parked[i]))) {
+                 parked_bytes -= parked[i]->total_bytes();
+                 parked.erase(parked.begin() + (long)i);
++                ++superseded;
+             } else {
+                 ++i;
+             }
+         }
+-        const size_t need = ncx_park_need_bytes(e, e.pos, live, cur_imgs, cks);
+-        if (need > conv_cache_bytes) return;
++        if (superseded)
++            std::fprintf(stderr, "[ncx] conversation cache: dropped %zu superseded parked conversation%s (an earlier state of this one); %s\n",
++                         superseded, superseded == 1 ? "" : "s", parked_line().c_str());
++        const size_t need = ncx_park_need_bytes(e, e.pos, live, cur_imgs, cks, park_ckpts);
++        if (need > conv_cache_bytes) {
++            std::fprintf(stderr, "[ncx] conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n", need >> 20);
++            return;
++        }
+         while ((int)parked.size() >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
+-            size_t victim = parked.size();
+-            for (size_t i = 0; i < parked.size(); ++i) {
+-                if (parked[i].get() == protect) continue;
+-                if (victim == parked.size() || parked[i]->used < parked[victim]->used) victim = i;
+-            }
+-            if (victim == parked.size()) return;
+-            parked_bytes -= parked[victim]->total_bytes();
+-            parked.erase(parked.begin() + (long)victim);
+-            ++park_evictions;
++            if (evict_one(protect, true) == 0) return;
++        }
++        // The physical-RAM gate (228m generate.cpp park path, --conversation-cache-min-free-mib): the snapshot has to fit beside the
++        // floor in the RAM and the commit room that are free now (ncx_host_park_avail_bytes).  The budget above only balances the
++        // cache's own bytes.  Oldest first until it fits, through the shared evict_for_ram loop (conversation_memory.hpp): at most
++        // `slots` entries, a stop at the first eviction whose memory does not show up (#5697), and none at all when even an empty
++        // cache would refuse (#2253 cannot_help: short by more than every parked entry that may go holds).
++        double ram_phys = 0, ram_commit = 0, ram_avail = 0;
++        auto admit = [&]() {
++            ram_avail = ncx_host_park_avail_bytes(&ram_phys, &ram_commit);
++            return strata::core::conversation_memory_admit(ram_avail > 0 ? std::optional<uint64_t>((uint64_t)ram_avail) : std::nullopt,
++                                                           (uint64_t)need, conv_floor_bytes);
++        };
++        size_t evictable = 0, evictable_n = 0;
++        for (const auto& pp : parked) if (pp.get() != protect) { evictable += pp->total_bytes(); ++evictable_n; }
++        const strata::core::EvictForRam r = strata::core::evict_for_ram(
++            admit, [&]() { return ram_avail > 0 ? std::optional<uint64_t>((uint64_t)ram_avail) : std::nullopt; },
++            [&]() { return evict_one(protect, false); }, (size_t)conv_cache_slots, (uint64_t)need + conv_floor_bytes, (uint64_t)evictable);
++        if (!r.fits) {
++            char note[200] = "";
++            if (r.cannot_help)
++                std::snprintf(note, sizeof note, "; short by %llu MiB, more than the %zu parked that may go hold (%zu MiB), so none was evicted",
++                              (unsigned long long)(r.short_by >> 20), evictable_n, evictable >> 20);
++            std::fprintf(stderr, "[ncx] conversation cache: skip parking (physical RAM admission; need %zu MiB plus %d MiB floor, %.0f MiB available "
++                         "(RAM %.0f, commit %.0f); evicted %zu, %zu still parked%s%s)\n",
++                         need >> 20, conv_min_free_mib, ram_avail / 1048576.0, ram_phys / 1048576.0, ram_commit / 1048576.0, r.evicted,
++                         parked.size(), r.no_progress ? "; the last eviction gave no memory back, so the rest stay parked" : "", note);
++            return;
+         }
++        if (r.evicted)
++            std::fprintf(stderr, "[ncx] conversation cache: evicted %zu parked conversation%s to admit this snapshot (%zu MiB plus %d MiB floor)\n",
++                         r.evicted, r.evicted == 1 ? "" : "s", need >> 20, conv_min_free_mib);
+         const double tp0 = now_s();
+-        std::unique_ptr<NcxParkedConv> p(new NcxParkedConv());
+-        ncx_park_save(e, *p, live, cur_imgs, cks);
++        std::unique_ptr<NcxParkedConv> p;
++        try {
++            p.reset(new NcxParkedConv());
++            ncx_park_save(e, *p, live, cur_imgs, cks, park_ckpts);
++        } catch (const std::bad_alloc&) {
++            // ncx_park_save queues no copy before its buffers exist; finish anything in flight before the partial image goes
++            CK(cudaStreamSynchronize(e.st));
++            p.reset();
++            std::fprintf(stderr, "[ncx] conversation cache: allocation failed; skip parking\n");
++            return;
++        }
+         p->used = ++park_clock;
+         const size_t pb = p->total_bytes();
+         const size_t n_ck = p->ckpts.size();
+         parked_bytes += pb;
+         parked.push_back(std::move(p));
+-        std::fprintf(stderr, "[ncx] conv-cache: parked %d tokens (%zu ckpts, %.1f MiB) in %.1f ms; slots=%zu/%d used=%.1f/%d MiB evictions=%llu\n",
+-                     (int)len, n_ck, pb / 1048576.0, (now_s() - tp0) * 1000.0, parked.size(), conv_cache_slots,
+-                     parked_bytes / 1048576.0, conv_cache_mib, (unsigned long long)park_evictions);
++        // the 228m line ("conversation cache: parked N tokens ...; parked=P bytes=B evictions=E"): serve's ConvCacheLog.EVENT reads it
++        std::fprintf(stderr, "[ncx] conversation cache: parked %d tokens (%zu ckpts, %.1f MiB) in %.1f ms; %s evictions=%llu slots=%zu/%d budget=%d MiB "
++                     "free=%.0f MiB\n",
++                     (int)len, n_ck, pb / 1048576.0, (now_s() - tp0) * 1000.0, parked_line().c_str(), (unsigned long long)park_evictions,
++                     parked.size(), conv_cache_slots, conv_cache_mib, ncx_host_park_avail_bytes() / 1048576.0);
+     };
+     auto add_ckpt = [&]() {
+         if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
+@@ -568,6 +704,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         const bool use_parked = best_parked && best_parked_ckpt && (!best || best_parked_ckpt->toks.size() > best->toks.size());
+         const NcxCkpt* chosen = use_parked ? best_parked_ckpt : best;
+         const size_t chosen_pc = chosen ? chosen->toks.size() : 0;
++        if (std::getenv("NCX_PREFIX_DEBUG")) {
++            // why a prompt resumes where it does: its common prefix with the live tokens and with each checkpoint (a checkpoint is
++            // usable only when the whole of it is a prefix of the prompt)
++            std::string cs;
++            for (const auto& c : cks) cs += " " + std::to_string(c.toks.size()) + ":" + std::to_string(ncx_lcp(c.toks, ids, c.toks.size()));
++            std::fprintf(stderr, "[ncx] prefix: prompt %zu, live %zu (common %zu), resume %zu%s; checkpoints len:common%s\n", ids.size(), live.size(),
++                         ncx_lcp(live, ids, live.size()), chosen_pc, use_parked ? " (parked)" : "", cs.c_str());
++        }
+         std::vector<NcxImgSig> new_live_imgs;
+         bool has_new_img_tokens = false;
+         if (has_img) {
+@@ -615,26 +759,32 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             if (!best_parked_ckpt->mtp_ok) mtp_live = false;
+             have_prev = true;
+             const double tr0 = now_s();
+-            const size_t h2d_bytes = ncx_park_restore(e, *best_parked, *best_parked_ckpt);
++            const size_t h2d_bytes = ncx_park_restore(e, *best_parked, *best_parked_ckpt, park_keep_heat);
+             reused = (int)best_parked_ckpt->toks.size();
+             live = best_parked_ckpt->toks;
+             live_imgs = new_live_imgs;
+             cks.clear();
+-            for (const auto& c : best_parked->ckpts) {
+-                if (c.toks.size() <= (size_t)reused && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size() &&
+-                    ncx_imgs_match_live(c.imgs, live_imgs)) {
+-                    NcxCkpt copy = c;
+-                    copy.used = ++clock;
+-                    cks.push_back(std::move(copy));
++            // the parked checkpoints at or below the resume point become live ones; at the RAM / commit limit (bad_alloc) the
++            // restore goes on with the ones copied so far (any subset is valid; the end one is not needed: pos is restored)
++            try {
++                for (const auto& c : best_parked->ckpts) {
++                    if (c.toks.size() <= (size_t)reused && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size() &&
++                        ncx_imgs_match_live(c.imgs, live_imgs)) {
++                        NcxCkpt copy = c;
++                        copy.used = ++clock;
++                        cks.push_back(std::move(copy));
++                    }
+                 }
++            } catch (const std::bad_alloc&) {
++                std::fprintf(stderr, "[ncx] conversation cache: allocation failed copying the parked checkpoints; %zu kept\n", cks.size());
+             }
+             while ((int)cks.size() > max_ckpts) {
+                 size_t v = 0;
+                 for (size_t i = 1; i < cks.size(); ++i) if (cks[i].toks.size() < cks[v].toks.size()) v = i;
+                 cks.erase(cks.begin() + (long)v);
+             }
+-            std::fprintf(stderr, "[ncx] conv-cache: restored %d tokens (%.1f MiB H2D) in %.1f ms\n",
+-                         reused, h2d_bytes / 1048576.0, (now_s() - tr0) * 1000.0);
++            std::fprintf(stderr, "[ncx] conversation cache: restored %d tokens (%.1f MiB H2D) in %.1f ms; %s\n",
++                         reused, h2d_bytes / 1048576.0, (now_s() - tr0) * 1000.0, parked_line().c_str());
+             std::printf("RESUME %d\n", reused);
+         } else if (best) {
+             if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
+diff --git a/terminal/serve/test_conv_cache_ncx_log.py b/terminal/serve/test_conv_cache_ncx_log.py
+new file mode 100644
+index 000000000..9060528ed
+--- /dev/null
++++ b/terminal/serve/test_conv_cache_ncx_log.py
+@@ -0,0 +1,53 @@
++"""NemoChonk ncx: the Monitor's Conversation cache card reads the engine's park / restore / refusal lines.  ncx writes them in the
++engine's own format ("conversation cache: parked N tokens ...; parked=P bytes=B evictions=E", ncx_serve.inc park_live), so the
++EVENT / DROPPED / SKIP expressions of ConvCacheLog read them without an ncx-specific rule; these lines are copied from a live run
++on the RTX 5090 (Strata-236 ncx, --conversation-cache-mib 4096 --conversation-cache-min-free-mib 2048)."""
++import tempfile
++import unittest
++from pathlib import Path
++
++from serve.server import ConvCacheLog
++
++ON = ("[ncx] serve: host-RAM conversation cache ON (4096 MiB, 16 slots, min 1024 tokens, RAM floor 2048 MiB, 3 checkpoints per park, "
++      "restore keeps the expert heat)\n")
++PARK_A = ("[ncx] conversation cache: parked 5886 tokens (3 ckpts, 142.9 MiB) in 23.6 ms; parked=1 bytes=149867420 evictions=0 slots=1/16 "
++          "budget=4096 MiB free=7627 MiB\n")
++PARK_B = ("[ncx] conversation cache: parked 31240 tokens (3 ckpts, 390.9 MiB) in 69.2 ms; parked=2 bytes=559762336 evictions=0 slots=2/16 "
++          "budget=4096 MiB free=6987 MiB\n")
++BACK = "[ncx] conversation cache: restored 4096 tokens (71.2 MiB H2D) in 23.2 ms; parked=2 bytes=559762336\n"
++DROPPED = ("[ncx] conversation cache: dropped 1 superseded parked conversation (an earlier state of this one); parked=1 "
++           "bytes=409894916\n")
++FLOOR = ("[ncx] conversation cache: skip parking (physical RAM admission; need 390 MiB plus 7400 MiB floor, 7407 MiB available (RAM 7407, "
++         "commit 64193); evicted 0, 1 still parked; short by 384 MiB, more than the 0 parked that may go hold (0 MiB), so none was evicted)\n")
++NO_PROGRESS = ("[ncx] conversation cache: skip parking (physical RAM admission; need 390 MiB plus 2048 MiB floor, 2000 MiB available (RAM 2000, "
++               "commit 50000); evicted 1, 3 still parked; the last eviction gave no memory back, so the rest stay parked)\n")
++BUDGET = "[ncx] conversation cache: skip parking (snapshot 5120 MiB exceeds available budget)\n"
++ALLOC = "[ncx] conversation cache: allocation failed; skip parking\n"
++
++
++def poll(*lines):
++    with tempfile.TemporaryDirectory() as d:
++        log = Path(d) / "engine.log"
++        log.write_text("".join(lines), encoding="utf-8")
++        return ConvCacheLog().poll(str(log), 0)
++
++
++class NcxCard(unittest.TestCase):
++    def test_parks_and_a_restore_count_and_move_the_bytes(self):
++        st = poll(ON, PARK_A, PARK_B, BACK)
++        self.assertEqual((st["parked"], st["bytes"], st["evictions"], st["parks"], st["restores"]), (2, 559762336, 0, 2, 1))
++        self.assertEqual((st["last_event"], st["last_tokens"]), ("restored", 4096))
++
++    def test_a_superseded_earlier_turn_lowers_the_parked_count(self):
++        st = poll(PARK_A, PARK_B, DROPPED)
++        self.assertEqual(st["parked"], 1)
++        self.assertEqual(st["parks"], 2)
++
++    def test_refusals_are_counted_by_reason(self):
++        st = poll(FLOOR, NO_PROGRESS, BUDGET, ALLOC)
++        self.assertEqual(st["refused"], {"ram_floor": 1, "ram_no_progress": 1, "budget": 1, "alloc": 1})
++        self.assertEqual(st["refused_total"], 4)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.42.0.windows.2
+

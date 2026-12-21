@@ -1,0 +1,52 @@
+From 5356442e25f1abbc6e0cd6a1b2bb06340d507a8f Mon Sep 17 00:00:00 2001
+From: havok2-htwo <65780686+havok2-htwo@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:20:05 +0100
+Subject: [PATCH 7/7] ncx review: earlier-turn supersede skips pinned header
+ checkpoints; a tier state must not hold a checkpoint past saved_len
+
+park_live's earlier_turn took the deepest checkpoint below a parked entry's end, pinned ones included. When that was the
+shared header (a park thinned to end + header, NCX_PARK_CKPTS=2, or a turn stopped in its prefill), every sibling chat
+sharing the header dropped the entry as its 'earlier turn'. Pinned checkpoints are skipped now, as the tier writer does.
+Live (NCX_PARK_CKPTS=2, three 5.6K siblings with a 3.3K header): parked=1,2,3, no superseded drop.
+
+The tier load's fit check now also refuses a checkpoint longer than saved_len: ncx_park_restore would copy KV rows past
+the layer (and past dsa_kv in the last layer). A park never writes one; only a damaged file could.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/nemochonk/ncx/ncx_serve.inc | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index 0424494b0..c66796630 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -448,11 +448,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         // starts the outgoing conversation).  A prompt ends in the answer's opening, which the next turn's prompt renders differently
+         // (measured on the Ultra card: a 5867-token prompt and the next turn's share 5865 tokens), so the deepest checkpoint below the
+         // entry's end (the end of its last prompt) may differ from the outgoing tokens in its last `supersede_tail` tokens.
++        // A pinned checkpoint (the shared system prompt + tools header) is never the end of a prompt: an entry whose deepest
++        // checkpoint below its end is its header (a park thinned to the end + the header, NCX_PARK_CKPTS=2, or a turn stopped in
++        // its prefill) would otherwise be dropped by every sibling chat that shares the header.  The tier's writer skips them too.
+         auto earlier_turn = [&](const NcxParkedConv& pp) -> bool {
+             if (supersede_tail <= 0) return false;
+             const NcxCkpt* d = nullptr;
+             for (const auto& c : pp.ckpts)
+-                if (c.toks.size() < (size_t)pp.saved_len && (!d || c.toks.size() > d->toks.size())) d = &c;
++                if (!c.pin && c.toks.size() < (size_t)pp.saved_len && (!d || c.toks.size() > d->toks.size())) d = &c;
+             if (!d || d->toks.size() >= len) return false;
+             const size_t common = ncx_lcp(d->toks, live, d->toks.size());
+             return common >= (size_t)conv_min_tokens && common + (size_t)supersede_tail >= d->toks.size() && ncx_imgs_match_live(d->imgs, cur_imgs);
+@@ -766,6 +769,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                         bool fit = lp->saved_len == (int)lp->toks.size() && lp->dsa_kv.size() == n_dsa * ncx_dsa_kv_layer_bytes(e, lp->saved_len) &&
+                                    (lp->mtp_ring.empty() || (lp->mtp_w == e.mtp.W_mtp && lp->mtp_ring.size() == ncx_mtp_ring_bytes(e)));
+                         for (const auto& c : lp->ckpts) {
++                            // a checkpoint past saved_len would make ncx_park_restore copy KV rows beyond the layer's [0, saved_len)
++                            // (and, in the last layer, past dsa_kv's end): a park never writes one, so only a damaged file has it
++                            fit = fit && c.toks.size() <= (size_t)lp->saved_len;
+                             fit = fit && c.blob.size() == ncx_ckpt_layer_bytes() * n_gdp && (c.hprev.empty() || c.hprev.size() == (size_t)H);
+                             if (c.toks.size() == tm.tokens && c.toks.size() < ids.size() && ncx_lcp(c.toks, ids, c.toks.size()) == c.toks.size() &&
+                                 ncx_imgs_prefix_match(c.imgs, req_img_h, req_img_b))
+-- 
+2.42.0.windows.2
+

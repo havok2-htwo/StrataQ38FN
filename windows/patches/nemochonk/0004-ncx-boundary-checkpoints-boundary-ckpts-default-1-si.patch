@@ -1,0 +1,324 @@
+From 6a03174b1c9faeba4d83b4686d0cebdcb55a5a25 Mon Sep 17 00:00:00 2001
+From: havok2-htwo <65780686+havok2-htwo@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:43:59 +0100
+Subject: [PATCH 4/7] ncx: boundary checkpoints (--boundary-ckpts, default 1):
+ siblings and regenerates reuse the shared prefix
+
+- The prefill also cuts and checkpoints at the template's boundaries (critique C3/A9):
+  before [MODEL_SETTINGS] (36) and at the first [INST] (3) (the system prompt + tools header, pinned;
+  headers under NCX_BOUNDARY_MIN_HEAD=256 tokens are skipped), and at the turn end: right after the last
+  [/INST]/[/TOOL_RESULTS] when <= 8 tokens follow (reasoning none: the prompt ends in [THINK][/THINK],
+  which the next turn does not render), else at n-1 (a regenerate re-reads one token).  A bound at or
+  below the resume point, or one the pp-pool guard jumps over, is skipped.
+- Pinned checkpoints: the LRU of add_ckpt and the restore trim take unpinned ones first; at most
+  NCX_BOUNDARY_PINS (default 4, <= max-ckpts/2) stay pinned, the least recently used is unpinned first.
+  A park keeps the longest pinned checkpoint right after its end (ncx_park_pick_ckpts), so a sibling
+  borrows the header from a parked donor too.
+- The end-of-prompt checkpoint is not taken when the prompt is "<turn end>[THINK][/THINK]" and the turn
+  end has a checkpoint (never resumed; it pushed the useful one out of the LRU and of a park).
+- A mid-prefill checkpoint stores the MTP hidden of its own last token (mtp_prefill_chunk copies it only
+  near the drafter's window, so 4096 checkpoints carried a stale one).
+- NCX_BOUNDARY_TURN=0: header bounds only.  NCX_PREFIX_DEBUG=1 also prints the bounds taken per request.
+
+Live (Ultra, effort none, 96 tokens): siblings with a 3K system prompt + 5 tools: cached 0 -> 3425 of 3636,
+TTFT 0.54 -> 0.18 s; sibling with another reasoning_effort 0 -> 3425; regenerate 4096 -> 5898 of 5900;
+next turn 4096 -> 5865 of 5900; edited last message 4096 -> 5865; A/B alternate 6K/31K: 111426 of 111602
+prompt tokens reused (B 31215 instead of 28672); image chat 0 -> 2245 of 2280; header borrowed from a
+parked donor (restored 3430 in 12.7 ms).  Cost on a cold pp-pool prefill: a new header adds one expert
+sweep (11K prompt +190 ms TTFT), the turn bound moves the pp-pool hand-back before the first token
+(8K +50 ms, 44K +180 ms TTFT).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/nemochonk/ncx/ncx_main.cu   |   5 +-
+ engine/src/nemochonk/ncx/ncx_serve.inc | 142 ++++++++++++++++++++++---
+ 2 files changed, 133 insertions(+), 14 deletions(-)
+
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index a4883a269..83494a439 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -4590,6 +4590,7 @@ int main(int argc, char** argv) {
+     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
+     int conv_cache_mib_arg = 0, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;
+     int conv_cache_min_free_mib_arg = 1024;  // the physical-RAM floor of a park (228m --conversation-cache-min-free-mib)
++    int boundary_ckpts_arg = 1;  // checkpoints at the template's header / turn boundaries (ncx_serve.inc; 0 = only every 4096 + prompt/generation ends)
+     std::string predict_arg;
+     int spec_arg = -1;
+     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
+@@ -4647,6 +4648,7 @@ int main(int argc, char** argv) {
+         else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
+         else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
+         else if (a == "--conversation-cache-min-free-mib") conv_cache_min_free_mib_arg = std::max(0, std::atoi(nx().c_str()));
++        else if (a == "--boundary-ckpts") boundary_ckpts_arg = std::atoi(nx().c_str());
+         else if (a == "--vision") vision_pack = nx();
+         else if (a == "--vision-mode") vision_mode = nx();
+         else if (a == "--image") image_path = nx();
+@@ -4789,7 +4791,8 @@ int main(int argc, char** argv) {
+         if (g_serve_spec) gdp_hist_setup(e);
+         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
+         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
+-                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, conv_cache_min_free_mib_arg);
++                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, conv_cache_min_free_mib_arg,
++                             boundary_ckpts_arg != 0);
+     }
+     if (cmd == "image") {
+         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index 654a20d28..c02ce970d 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -68,6 +68,9 @@ struct NcxCkpt {
+     // checkpoint only needs the hidden of its last token. mtp_ok == the MTP cells cover exactly [0, toks.size()-1) when it was saved.
+     bool mtp_ok = false;
+     std::vector<uint16_t> hprev;
++    // a boundary checkpoint of the shared header (--boundary-ckpts: before [MODEL_SETTINGS] / at the first [INST]): the LRU of
++    // add_ckpt and the restore trim take unpinned checkpoints first, a park keeps the longest pinned one right after its end
++    bool pin = false;
+ };
+ 
+ static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
+@@ -153,7 +156,10 @@ static size_t ncx_mtp_ring_bytes(const Engine& e) {
+ // 27.1 MiB each, next to 10 KiB of KV per token (a 10-turn chat ~300 MiB, 32K tokens ~650 MiB).  `max_keep` > 0 thins them (NCX_PARK_CKPTS,
+ // default 3): the end of the conversation (park_save adds a fresh one when there is none, and it counts), then the newest one below it
+ // (the end of the last prompt: the next turn resumes there when the client does not send the reasoning back), then the largest multiple
+-// of 4096 (an edited or regenerated last message), then the rest longest first.  `max_keep` <= 0 keeps every valid one (the upstream rule).
++// of 4096 (an edited or regenerated last message), then the rest longest first.  With boundary checkpoints the longest pinned one (the
++// shared system prompt + tools header: siblings of this chat borrow it) comes right after the end; and the end-of-prompt checkpoint of a
++// prompt that ends in an empty thinking block is not taken at all, so "the newest below the end" is then its turn boundary (the end of the
++// last [/INST], where the next turn resumes).  `max_keep` <= 0 keeps every valid one (the upstream rule).
+ // Valid = at least 16 tokens, a prefix of the parked tokens and images.  Returns indexes into `cks` in their order; `has_end` says
+ // whether the end checkpoint is among them.
+ static std::vector<size_t> ncx_park_pick_ckpts(const std::vector<NcxCkpt>& cks, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
+@@ -176,7 +182,14 @@ static std::vector<size_t> ncx_park_pick_ckpts(const std::vector<NcxCkpt>& cks,
+     if (has_end) take(by_len[k0++]);                     // the end (the longest valid one is the end when there is one)
+     const size_t room = (size_t)std::max(1, max_keep) - 1;  // the end's place is taken either way (a fresh one when missing)
+     size_t others = 0;
+-    if (k0 < by_len.size() && others < room) { take(by_len[k0]); ++others; }  // the newest below the end
++    for (size_t j = k0; j < by_len.size() && others < room; ++j) {  // the longest pinned (boundary) checkpoint
++        if (cks[by_len[j]].pin) { take(by_len[j]); ++others; break; }
++    }
++    for (size_t j = k0; j < by_len.size() && others < room; ++j) {  // the newest below the end
++        const size_t before = keep.size();
++        take(by_len[j]);
++        if (keep.size() > before) { ++others; break; }
++    }
+     for (size_t j = k0; j < by_len.size() && others < room; ++j) {
+         if (cks[by_len[j]].toks.size() % 4096 == 0) {
+             const size_t before = keep.size();
+@@ -362,7 +375,8 @@ static std::string ncx_pct_decode(const std::string& s) {
+ }
+ 
+ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
+-                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024, int conv_min_free_mib = 1024) {
++                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024, int conv_min_free_mib = 1024,
++                         bool boundary_ckpts = false) {
+     struct Q {
+         std::mutex mu;
+         std::condition_variable cv;
+@@ -398,6 +412,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+     // NCX_PARK_SUPERSEDE_TAIL: how many tokens at the end of a parked turn's last prompt may differ from the outgoing conversation for
+     // the park to replace it as an earlier turn (park_live earlier_turn; 0 = strict prefixes only, the upstream rule)
+     const int supersede_tail = std::getenv("NCX_PARK_SUPERSEDE_TAIL") ? std::atoi(std::getenv("NCX_PARK_SUPERSEDE_TAIL")) : 8;
++    // --boundary-ckpts (critique C3/A9): the prefill also cuts and checkpoints at the template's turn boundaries, so a sibling chat (same
++    // system prompt + tools, another user message) and a regenerate resume there instead of at the last multiple of 4096.  NCX_BOUNDARY_PINS:
++    // how many header checkpoints stay pinned against the LRU (the oldest pinned one is unpinned first); NCX_BOUNDARY_MIN_HEAD: the
++    // shortest header worth a checkpoint (one checkpoint is 27 MiB, as much as ~2,800 tokens of KV).
++    const int boundary_pins = std::max(0, std::min(std::max(1, max_ckpts) / 2,
++                                                   std::getenv("NCX_BOUNDARY_PINS") ? std::atoi(std::getenv("NCX_BOUNDARY_PINS")) : 4));
++    const int boundary_min_head = std::max(16, std::getenv("NCX_BOUNDARY_MIN_HEAD") ? std::atoi(std::getenv("NCX_BOUNDARY_MIN_HEAD")) : 256);
++    // NCX_BOUNDARY_TURN=0: no turn-end bound (header bounds only).  Its cost on a cold pp-pool prefill: the last 2 tokens run as their own
++    // chunk, so the borrowed slots are given back before the first token instead of after it (measured +50 ms TTFT at 8K, +180 ms at 44K;
++    // end to end about the same); a following turn then resumes 2 tokens short of the previous prompt instead of at its last 4096 multiple.
++    const bool boundary_turn = !std::getenv("NCX_BOUNDARY_TURN") || std::atoi(std::getenv("NCX_BOUNDARY_TURN")) != 0;
++    const bool prefix_debug = std::getenv("NCX_PREFIX_DEBUG") != nullptr;
+     if (conv_on) {
+         conv_cache_slots = std::max(1, conv_cache_slots);
+         conv_min_tokens = std::max(16, conv_min_tokens);
+@@ -423,6 +449,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                      conv_cache_mib, conv_cache_slots, conv_min_tokens, conv_min_free_mib, park_ckpts,
+                      park_keep_heat ? ", restore keeps the expert heat" : "");
+     }
++    if (prefix_cache && boundary_ckpts)
++        std::fprintf(stderr, "[ncx] serve: boundary checkpoints ON (header >= %d tokens, %d pinned at most%s)\n", boundary_min_head, boundary_pins,
++                     boundary_turn ? ", turn end" : "");
+     const size_t conv_cache_bytes = conv_on ? (size_t)conv_cache_mib * 1048576ull : 0ull;
+     const uint64_t conv_floor_bytes = (uint64_t)conv_min_free_mib << 20;
+     std::vector<std::unique_ptr<NcxParkedConv>> parked;
+@@ -574,20 +603,38 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                      (int)len, n_ck, pb / 1048576.0, (now_s() - tp0) * 1000.0, parked_line().c_str(), (unsigned long long)park_evictions,
+                      parked.size(), conv_cache_slots, conv_cache_mib, ncx_host_park_avail_bytes() / 1048576.0);
+     };
+-    auto add_ckpt = [&]() {
++    // at most `boundary_pins` pinned checkpoints: the least recently used pinned ones (other than `keep`) go back to the plain LRU
++    auto cap_pins = [&](const NcxCkpt* keep) {
++        for (;;) {
++            int n_pin = 0;
++            NcxCkpt* oldest = nullptr;
++            for (auto& c : cks) {
++                if (!c.pin) continue;
++                ++n_pin;
++                if (&c != keep && (!oldest || c.used < oldest->used)) oldest = &c;
++            }
++            if (n_pin <= boundary_pins || !oldest) return;
++            oldest->pin = false;
++        }
++    };
++    auto add_ckpt = [&](bool pin = false) {
+         if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
+         std::vector<NcxImgSig> c_imgs;
+         if (!imgs_at_pos((size_t)e.pos, c_imgs)) return;
++        pin = pin && boundary_pins > 0;
+         for (auto& c : cks) {
+             if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size() &&
+                 c.imgs.size() == c_imgs.size() && ncx_imgs_match_live(c.imgs, c_imgs)) {
+                 c.used = ++clock;
++                if (pin && !c.pin) { c.pin = true; cap_pins(&c); }
+                 return;
+             }
+         }
+         if ((int)cks.size() >= max_ckpts) {
+-            size_t v = 0;
+-            for (size_t i = 1; i < cks.size(); ++i) if (cks[i].used < cks[v].used) v = i;
++            // least recently used, unpinned first (a header checkpoint outlives the turns of the chats that share it)
++            size_t v = cks.size();
++            for (size_t i = 0; i < cks.size(); ++i)
++                if (v == cks.size() || (cks[i].pin < cks[v].pin) || (cks[i].pin == cks[v].pin && cks[i].used < cks[v].used)) v = i;
+             cks.erase(cks.begin() + (long)v);
+         }
+         NcxCkpt c;
+@@ -595,7 +642,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         c.imgs = std::move(c_imgs);
+         ncx_ckpt_save(e, c);
+         c.used = ++clock;
++        c.pin = pin;
+         cks.push_back(std::move(c));
++        if (pin) cap_pins(&cks.back());
+     };
+ 
+     uint64_t gen_seq = 0;
+@@ -704,11 +753,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         const bool use_parked = best_parked && best_parked_ckpt && (!best || best_parked_ckpt->toks.size() > best->toks.size());
+         const NcxCkpt* chosen = use_parked ? best_parked_ckpt : best;
+         const size_t chosen_pc = chosen ? chosen->toks.size() : 0;
+-        if (std::getenv("NCX_PREFIX_DEBUG")) {
++        if (prefix_debug) {
+             // why a prompt resumes where it does: its common prefix with the live tokens and with each checkpoint (a checkpoint is
+-            // usable only when the whole of it is a prefix of the prompt)
++            // usable only when the whole of it is a prefix of the prompt; * = pinned)
+             std::string cs;
+-            for (const auto& c : cks) cs += " " + std::to_string(c.toks.size()) + ":" + std::to_string(ncx_lcp(c.toks, ids, c.toks.size()));
++            for (const auto& c : cks)
++                cs += " " + std::to_string(c.toks.size()) + (c.pin ? "*" : "") + ":" + std::to_string(ncx_lcp(c.toks, ids, c.toks.size()));
+             std::fprintf(stderr, "[ncx] prefix: prompt %zu, live %zu (common %zu), resume %zu%s; checkpoints len:common%s\n", ids.size(), live.size(),
+                          ncx_lcp(live, ids, live.size()), chosen_pc, use_parked ? " (parked)" : "", cs.c_str());
+         }
+@@ -778,9 +828,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             } catch (const std::bad_alloc&) {
+                 std::fprintf(stderr, "[ncx] conversation cache: allocation failed copying the parked checkpoints; %zu kept\n", cks.size());
+             }
++            cap_pins(nullptr);
+             while ((int)cks.size() > max_ckpts) {
+-                size_t v = 0;
+-                for (size_t i = 1; i < cks.size(); ++i) if (cks[i].toks.size() < cks[v].toks.size()) v = i;
++                size_t v = 0;  // the shortest unpinned one first
++                for (size_t i = 1; i < cks.size(); ++i)
++                    if (cks[i].pin < cks[v].pin || (cks[i].pin == cks[v].pin && cks[i].toks.size() < cks[v].toks.size())) v = i;
+                 cks.erase(cks.begin() + (long)v);
+             }
+             std::fprintf(stderr, "[ncx] conversation cache: restored %d tokens (%.1f MiB H2D) in %.1f ms; %s\n",
+@@ -812,17 +864,75 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         int o = reused;
+         bool stopped = false;
+         double last_pp = t0;
++        // Boundary checkpoints (--boundary-ckpts; critique C3/A9).  The template writes [SYSTEM_PROMPT]..[AVAILABLE_TOOLS]..[MODEL_SETTINGS]..
++        // before the first [INST] (pack chat_template.jinja), and [MODEL_SETTINGS] carries the request's reasoning_effort / native schema
++        // (server.py, nemochonk_dialect), so the prefill also cuts:
++        //   - before [MODEL_SETTINGS] (36) and at the first [INST] (3): the shared header of sibling chats, pinned;
++        //   - the turn end: right after the last [/INST] (4) / [/TOOL_RESULTS] (8) when only a few tokens follow (reasoning none: the
++        //     prompt ends in the empty [THINK][/THINK] block, which the next turn does not render; measured 5865 of 5867 shared), else
++        //     at n-1 (a regenerate of the same prompt re-reads one token: a checkpoint must leave >= 1 token to forward).
++        // A bound at or below the resume point, or one the pp-pool guard jumps over, is skipped.
++        std::vector<std::pair<int, bool>> bounds;  // (position, pinned), ascending
++        bool empty_think_tail = false;  // the prompt is "<turn end><empty thinking block>": its own end checkpoint never matches a next turn
++        int turn_bound = -1;
++        if (prefix_cache && boundary_ckpts) {
++            int first_inst = -1, settings = -1, turn_end = -1;
++            for (int i = 0; i < n; ++i) {
++                if (ids[(size_t)i] == 3) { first_inst = i; break; }
++                if (ids[(size_t)i] == 36 && settings < 0) settings = i;
++            }
++            for (int i = n - 1; i >= 0 && i >= n - 9; --i)
++                if (ids[(size_t)i] == 4 || ids[(size_t)i] == 8) { turn_end = i + 1; break; }
++            if (first_inst >= 0) {
++                if (settings >= boundary_min_head) bounds.emplace_back(settings, true);
++                if (first_inst >= boundary_min_head) bounds.emplace_back(first_inst, true);
++            }
++            if (boundary_turn) {
++                turn_bound = (turn_end > 0 && turn_end < n) ? turn_end : n - 1;
++                if (turn_end > 0 && turn_end < n) {
++                    empty_think_tail = true;
++                    for (int i = turn_end; i < n; ++i) if (ids[(size_t)i] != 34 && ids[(size_t)i] != 35) { empty_think_tail = false; break; }
++                }
++                bounds.emplace_back(turn_bound, false);
++            }
++            std::vector<std::pair<int, bool>> keep_b;
++            for (const auto& b : bounds)
++                if (b.first > reused && b.first < n && b.first >= 16 && (keep_b.empty() || b.first > keep_b.back().first)) keep_b.push_back(b);
++            bounds.swap(keep_b);
++        }
++        size_t bi = 0;
++        std::string bound_log;
++        bool turn_ckpt = turn_bound >= 0 && turn_bound == reused;  // a regenerate resumed right there
+         const int ppc = has_new_img_tokens ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+         while (o < n) {
+             int T = std::min(ppc, n - o);
+             const int to4k = 4096 - (o % 4096);
+             if (to4k < T) T = to4k;
++            while (bi < bounds.size() && bounds[bi].first <= o) ++bi;
++            if (bi < bounds.size() && bounds[bi].first < o + T) T = bounds[bi].first - o;
+             if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
+             e.forward(ids.data() + o, T);
+             if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
+             o += T;
+             if (o == n) e.logits(T - 1, 1);
+-            if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
++            const bool at_bound = bi < bounds.size() && bounds[bi].first == o;
++            if (o < n && (o % 4096 == 0 || at_bound)) {
++                // the checkpoint's MTP hidden is the one of its last token: mtp_prefill_chunk copies it only near the drafter's window
++                if (mtp_live) CK(cudaMemcpyAsync(e.mtp.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
++                std::vector<int> save(live);
++                live.resize((size_t)o);
++                auto have_at_o = [&]() {
++                    for (const auto& c : cks) if (c.toks.size() == (size_t)o && ncx_lcp(c.toks, live, (size_t)o) == (size_t)o) return true;
++                    return false;
++                };
++                const bool had = prefix_debug && have_at_o();
++                add_ckpt(at_bound && bounds[bi].second);
++                if (at_bound && o == turn_bound) turn_ckpt = have_at_o();  // add_ckpt refuses a cut inside an image
++                live = std::move(save);
++                if (at_bound) {
++                    if (prefix_debug) bound_log += " " + std::to_string(o) + (bounds[bi].second ? "*" : "") + (had ? "(had)" : "");
++                }
++            }
+             const double nw = now_s();
+             if (nw - last_pp > 0.25 || o == n) {
+                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
+@@ -840,7 +950,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             std::fflush(stdout);
+             continue;
+         }
+-        add_ckpt();  // end of prompt
++        // end of prompt.  Not when the prompt ends in the empty thinking block and its turn end has a checkpoint: the next turn renders
++        // the answer right after [/INST] (no empty block), so this one would never be resumed and would only push a useful one out of the
++        // LRU and of a park's few checkpoints; a continuation of the generated tokens resumes from the end-of-generation one.
++        if (!(empty_think_tail && turn_ckpt && max_new > 0)) add_ckpt();
++        if (prefix_debug && !bounds.empty())
++            std::fprintf(stderr, "[ncx] boundary checkpoints:%s%s (resume %d, prompt %d)\n", bound_log.empty() ? " none taken" : bound_log.c_str(),
++                         empty_think_tail && turn_ckpt && max_new > 0 ? ", end-of-prompt skipped" : "", reused, n);
+         if (max_new == 0) {
+             if (e.pp_on) e.pp_end();
+             std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
+-- 
+2.42.0.windows.2
+
