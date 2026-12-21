@@ -5,12 +5,16 @@ Appends one JSON line per run to bench_results.jsonl next to this script.
 """
 import argparse
 import json
+import os
 import statistics
 import time
 import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# BENCH_TEMP: request temperature (default 0 = greedy, MTP drafts on); the API key from api_key.txt when the server wants one
+_KEY = (HERE / "api_key.txt").read_text(encoding="utf-8").strip() if (HERE / "api_key.txt").exists() else ""
+AUTH = {"Authorization": f"Bearer {_KEY}"} if _KEY else {}
 
 PROMPTS = {
     "chat": "Explain in detail how a CPU branch predictor works, including two-level adaptive predictors and TAGE.",
@@ -34,11 +38,11 @@ DEFAULT = ["chat", "code", "de", "long4k"]
 def run_one(url, prompt, max_tokens):
     body = json.dumps({
         "model": "strata", "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0, "reasoning_effort": "none", "max_tokens": max_tokens,
+        "temperature": float(os.environ.get("BENCH_TEMP", "0")), "reasoning_effort": "none", "max_tokens": max_tokens,
         "stream": True, "stream_options": {"include_usage": True},
     }).encode()
     req = urllib.request.Request(url + "/v1/chat/completions", data=body,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", **AUTH})
     t0 = time.perf_counter()
     first = last = None
     n_chunks = 0

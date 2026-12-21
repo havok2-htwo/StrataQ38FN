@@ -27,6 +27,10 @@ MODELS = [
     {"id": "qwen4-q4xl", "label": "Qwen4-35B-A3B UD-Q4_K_XL",
      "bat": ROOT / "Start-Qwen4-Q4_K_XL.bat", "bat_args": ["1"], "model": "qwen4-35b-a3b-ud-q4_k_xl",
      "match": "qwen4-35b-a3b-ud-q4_k_xl"},
+    # seit 2026-12-21: Mistral 5 Nano NemoChonk-95B-A7B (Strata-Pack Ultra) auf Strata 0.2.36.1 + windows/patches/nemochonk
+    {"id": "nemochonk-ultra", "label": "Mistral 5 NemoChonk 95B-A7B Ultra",
+     "bat": ROOT / "Start-NemoChonk-Ultra.bat", "model": "nemochonk-ultra",
+     "match": "nemochonk"},
 ]
 BY_ID = {m["id"]: m for m in MODELS}
 CREATE_NEW_CONSOLE = 0x00000010
