@@ -53,7 +53,11 @@ def prompt_of(t):
 
 def ask(url, text, effort, loop, max_tokens, timeout=3600):
     body = {"model": MODEL, "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "seed": 1}
-    if effort == "off":
+    if os.environ.get("LOOPBENCH_TEMP"):          # z.B. 0 (greedy) oder 1.0; ohne: Server-Default
+        body["temperature"] = float(os.environ["LOOPBENCH_TEMP"])
+    if effort == "off" and os.environ.get("LOOPBENCH_OFF_EFFORT"):   # NemoChonk: "none" statt enable_thinking
+        body["reasoning_effort"] = os.environ["LOOPBENCH_OFF_EFFORT"]
+    elif effort == "off":
         body["chat_template_kwargs"] = {"enable_thinking": False}
     else:
         body["reasoning_effort"] = effort

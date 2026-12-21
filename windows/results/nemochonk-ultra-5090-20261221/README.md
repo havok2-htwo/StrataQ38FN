@@ -101,6 +101,28 @@ Geht nicht / Risiko:
 - `/v1/messages` (Anthropic) ignoriert `strata_delta` statt 409.
 - Kalter Prompt mit neuem Header ist durch Boundary-Checkpoints 50-190 ms langsamer (einmalig pro neuem Prompt).
 
+## Antwortqualitaet: loopbench (HumanEval+ 41 Code, MATH-500 L5 37 Mathe)
+
+`loopbench/loop_eval.py run --cell nc-ultra-... --effort off|high` gegen die finale Config, mit `LOOPBENCH_MODEL=nemochonk-ultra`,
+`LOOPBENCH_OFF_EFFORT=none` und `LOOPBENCH_TEMP=0` bzw. `1.0`. Die Qwen3.8-Zeilen stammen aus loopbench/results.jsonl
+(Zelle `q38-off`, ohne Loop) und laufen auf denselben 78 Aufgaben.
+
+| Lauf | Code | Mathe | abgeschnitten | Tokens (Median) | Decode tok/s (Median) | Laufzeit |
+|---|---|---|---|---|---|---|
+| NemoChonk greedy, reasoning none | 35/41 | 35/37 | 3 | 251 | 327 | 3,4 min |
+| NemoChonk T=1 (spec-sampled), reasoning none | 34/41 | 33/37 | 4 | 251 | 281 | 4,3 min |
+| **NemoChonk greedy, reasoning high** | **40/41** | **37/37** | 0 | 648 | 230 | 10,9 min |
+| Qwen3.8 IQ4_XS, Denken aus | 38/41 | 33/37 | 4 | 586 | 197 | 7,1 min |
+| Qwen3.8 IQ4_XS, low | 36/41 | 37/37 | 0 | 716 | 176 | 9,1 min |
+| Qwen3.8 IQ4_XS, medium | 38/41 | 37/37 | 0 | 857 | 174 | 9,8 min |
+| Qwen3.8 IQ4_XS, xhigh | 39/41 | 36/37 | 0 | 722 | 146 | 25,8 min |
+
+- T=1 mit `--spec-sampled 1` liegt im Rauschen von greedy (-1 Code, -2 Mathe bei 78 Aufgaben). Ein Hinweis, dass die exakte
+  Spekulativ-Abtastung die Qualitaet verschlechtert, ist das nicht. Ein A/B gegen `--spec-sampled 0` wurde nicht gemessen.
+- Mit Reasoning high ist NemoChonk die beste Zelle aller bisherigen loopbench-Laeufe (77/78; Qwen4 und Qwen3.8 erreichen hoechstens 76/78).
+  Es braucht dabei weniger Tokens als Qwen3.8 und laeuft schneller.
+- Mit nur 78 Aufgaben ist +-2 Rauschen.
+
 ## Start
 
 ```bat
@@ -110,7 +132,7 @@ X:\dev\StrataQ38FN\_run-strata-236.cmd X:\dev\StrataQ38FN\Strata\strata-nemochon
 
 Oder `Start-NemoChonk-Ultra.bat` (Desktop/Dashboard, ruft dieselbe Config auf). Bereit nach ~30 s (Zeile `ready:`). Endpunkte: `POST http://127.0.0.1:8080/v1/chat/completions`, `GET /metrics`,
 `GET /health`, Bearer-Key aus `api_key.txt`. Engine-Log: `Strata\strata-nemochonk-ultra.log`.
-`.env` (vom Runner gelesen): `STRATA_NEMOCHONK_FORCE_GREEDY=0`, `BIND_HOST=127.0.0.1`, `STRATA_DELTA=1`, `STRATA_DELTA_MIB=256`.
+`.env` (vom Runner gelesen): `STRATA_NEMOCHONK_FORCE_GREEDY=0`, `STRATA_DELTA=1`, `STRATA_DELTA_MIB=256`.
 GPU-Vision-Variante: gleicher Aufruf mit `Strata\strata-nemochonk-ultra-gpuvision.json`.
 
 ## Rohdaten (`raw/`)
