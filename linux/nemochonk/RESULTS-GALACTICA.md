@@ -11,7 +11,7 @@ Raw data: `linux/results/nemochonk-win1-20261223-002527`, `linux/results/nemocho
 | read ~211K tokens | 8,496 tok/s (24.9 s) | 4,562 | 2,252 |
 | write, chat, greedy | 128 tok/s | 113 | 125 |
 | write, code, greedy | 222 / 228 tok/s | 184 / 199 | 207 / 250 |
-| experts in VRAM | 100 % | not all | 87 % |
+| experts in VRAM | 100 % | 80 % | 87 % |
 
 The ~211K prompts of the two 2-card variants ran at the same time (one pair each). `NCX_PEER_SUM=1` (engine bench, 32K, peer pool): 3,785 -> 4,614 tok/s.
 
