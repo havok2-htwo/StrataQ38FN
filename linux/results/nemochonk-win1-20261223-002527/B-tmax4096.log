@@ -1,0 +1,21 @@
+[ncx] elastic KV ON (granule 2.0 MiB, ctx=262144, kv=bf16)
+[ncx] routing prior: Section 2 strp_prior_f32
+[ncx] Section 1 (4.95 GiB) read sequentially in 0.8s
+[ncx] ARCH NVIDIA GeForce RTX 3090: sm_86, 82 SMs, L2 6 MiB, VRAM 23.6 GiB (discrete) -> class Ampere, table: RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18 | w1 rows/warp 2, w2 passes 2, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default off, tmax 2048, experts int8 dp4a, int8 activations
+[ncx] PLAN: context 0.78 + trunk 4.33 + state 0.03 (kv_max 2.50 elastic) + scratch 2.31 + experts 15.74 (pool 5056) = 23.18 GiB of budget 23.56 GiB
+[ncx] trunk uploaded: 4.33 GiB in 2.6s
+[ncx] peer: partial sums on the way back for prefill (NCX_PEER_SUM=1), 120.0 -> 12.0 MiB per full chunk and layer
+[ncx] experts: PEER-POOL (host-staged), GPU1 21.09 GiB (6793 experts) + GPU0 POOL 16.65 GiB (5586 hot + 128 scratch, elastic VMM) + pinned RAM 21.12 GiB + pageable RAM 0.00 GiB
+[ncx] READY: trunk 4.33 GiB + experts 16.65 GiB (pool) + state 0.03 GiB; GPU used 23.23 GiB of 23.56 GiB (plan 23.18 GiB, delta 43 MiB); load 25.7s
+[kv] pos 4096: mapped 0.047 GiB of 2.50 GiB reserved; device used 23.27 GiB
+[ncx] grouped prefill experts active (INT8 mma fused)
+[bench] prefill 4096 tokens: 0.99s = 4130.6 tok/s
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 23.25 GiB
+[kv] elastic pool shrink: hot slots 5586 -> 5540 (freed 0.123 GiB VRAM for KV growth)
+[kv] pos 32768: mapped 0.312 GiB of 2.50 GiB reserved; device used 23.43 GiB
+[bench] prefill 32768 tokens: 6.49s = 5052.7 tok/s
+[kv] elastic pool restore: hot slots 5540 -> 5586 (pool mapped 16.65 GiB)
+[kv] reset: unmapped 0.312 GiB (mapped now 0.000 GiB); device used 23.25 GiB
+[kv] pos 33: mapped 0.047 GiB of 2.50 GiB reserved; device used 23.29 GiB
+[bench] decode 200 tokens: 1.82s = 110.09 tok/s (expert hit rate 0.979, fetched 0.72 GiB, SSD reads 0)
+{"prefill_tok_s":{"4096":4130.6,"32768":5052.7},"decode_tok_s":110.09,"decode_tokens":200,"vram_used_gib":23.29,"ram_used_gib":22.70,"ssd_reads":false,"ssd_read_count":0,"expert_hit_rate":0.9790,"expert_mode":"pool","expert_bytes_fetched_decode_gib":0.719,"max_ctx":262144,"tmax":4096}

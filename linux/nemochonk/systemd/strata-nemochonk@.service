@@ -1,0 +1,33 @@
+# NemoChonk-Nano-95B-A7B (Mistral 5 Nano) on two of the four RTX 3090s, one instance per card pair. User unit, template:
+#   strata-nemochonk@a  -> linux/nemochonk/configs/nemochonk-a.json + nemochonk-a.env (GPU 0+1, :8093)
+#   strata-nemochonk@b  -> nemochonk-b.json / .env (GPU 2+3, :8094)
+#   strata-nemochonk@replicas -> one server, two engines (:8091 test); strata-nemochonk@gguf-a -> nc_main GGUF (:8095)
+# Server tree: Strata-236 (v0.2.36.1 + windows/patches/nemochonk), its own venv. Install: linux/nemochonk/install-units.sh.
+# Production (strata.service, Flash-Next) holds all four cards: the two never run together (Conflicts=; window-nemochonk.sh).
+[Unit]
+Description=Strata NemoChonk instance %i (linux/nemochonk/configs/nemochonk-%i.json)
+After=network-online.target strata.service
+Conflicts=strata.service
+
+[Service]
+Type=simple
+WorkingDirectory=/media/raid0/StrataQ38FN/Strata-236/terminal
+Environment=PATH=/usr/local/cuda-13.0/bin:/usr/bin:/bin
+# PORT, BIND_HOST and the server switches (STRATA_DELTA, STRATA_NEMOCHONK_FORCE_GREEDY, ...)
+EnvironmentFile=/media/raid0/StrataQ38FN/linux/nemochonk/configs/nemochonk-%i.env
+ExecStart=/media/raid0/StrataQ38FN/Strata-236/.venv/bin/python /media/raid0/StrataQ38FN/Strata-236/terminal/serve/server.py --engine strata --config /media/raid0/StrataQ38FN/linux/nemochonk/configs/nemochonk-%i.json --port ${PORT} --host ${BIND_HOST}
+# 2 instances x 96G = 192G (production's own cap is 224G). The engine's park gate does NOT see this limit (it reads the root cgroup,
+# ncx_main.cu:133-163): --conversation-cache-mib (64 GiB) stays far enough below it. No MemoryHigh (the RAM guard would read it as a limit).
+MemoryMax=96G
+MemorySwapMax=0
+KillMode=mixed
+# a 47 GiB pack + pinned RAM tier: give the engine time to let go (SSD tier writes finish before exit)
+TimeoutStartSec=1800
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=15
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=default.target

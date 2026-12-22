@@ -1,0 +1,120 @@
+nemochonk topo-check 2026-12-22T23:55:44+01:00 on Galactica
+
+=== nvidia-smi topo -m
+	[4mGPU0	GPU1	GPU2	GPU3	CPU Affinity	NUMA Affinity	GPU NUMA ID[0m
+GPU0	 X 	NODE	NODE	NODE	0-127	0		N/A
+GPU1	NODE	 X 	NODE	NODE	0-127	0		N/A
+GPU2	NODE	NODE	 X 	PHB	0-127	0		N/A
+GPU3	NODE	NODE	PHB	 X 	0-127	0		N/A
+
+Legend:
+
+  X    = Self
+  SYS  = Connection traversing PCIe as well as the SMP interconnect between NUMA nodes (e.g., QPI/UPI)
+  NODE = Connection traversing PCIe as well as the interconnect between PCIe Host Bridges within a NUMA node
+  PHB  = Connection traversing PCIe as well as a PCIe Host Bridge (typically the CPU)
+  PXB  = Connection traversing multiple PCIe bridges (without traversing the PCIe Host Bridge)
+  PIX  = Connection traversing at most a single PCIe bridge
+  NV#  = Connection traversing a bonded set of # NVLinks
+
+=== nvidia-smi topo -p2p r (read)
+ 	[4mGPU0	GPU1	GPU2	GPU3	[0m
+ GPU0	X	CNS	CNS	CNS	
+ GPU1	CNS	X	CNS	CNS	
+ GPU2	CNS	CNS	X	CNS	
+ GPU3	CNS	CNS	CNS	X	
+
+Legend:
+
+  X    = Self
+  OK   = Status Ok
+  CNS  = Chipset not supported
+  GNS  = GPU not supported
+  TNS  = Topology not supported
+  NS   = Not supported
+  U    = Unknown
+
+=== nvidia-smi topo -p2p w (write)
+ 	[4mGPU0	GPU1	GPU2	GPU3	[0m
+ GPU0	X	CNS	CNS	CNS	
+ GPU1	CNS	X	CNS	CNS	
+ GPU2	CNS	CNS	X	CNS	
+ GPU3	CNS	CNS	CNS	X	
+
+Legend:
+
+  X    = Self
+  OK   = Status Ok
+  CNS  = Chipset not supported
+  GNS  = GPU not supported
+  TNS  = Topology not supported
+  NS   = Not supported
+  U    = Unknown
+
+=== NVLink
+GPU 0: NVIDIA GeForce RTX 3090 (UUID: GPU-7ac80311-dab7-79cf-7ebd-6a619f9af084)
+NVML: Unable to retrieve NVLink information as all links are inActive
+GPU 1: NVIDIA GeForce RTX 3090 (UUID: GPU-90c9739a-4ecc-1e52-8d3a-5cfeddd399b4)
+NVML: Unable to retrieve NVLink information as all links are inActive
+GPU 2: NVIDIA GeForce RTX 3090 (UUID: GPU-7cec164a-678d-5212-7fee-c4cffcd68ef9)
+NVML: Unable to retrieve NVLink information as all links are inActive
+GPU 3: NVIDIA GeForce RTX 3090 (UUID: GPU-e1a6fcf5-db36-d769-a708-2fb3e603092e)
+NVML: Unable to retrieve NVLink information as all links are inActive
+
+=== PCIe link (current / max), power, memory
+index, pci.bus_id, name, pcie.link.gen.current, pcie.link.gen.max, pcie.link.width.current, pcie.link.width.max, power.limit [W], power.default_limit [W], power.max_limit [W], memory.total [MiB], memory.used [MiB]
+0, 00000000:01:00.0, NVIDIA GeForce RTX 3090, 3, 3, 16, 16, 380.00 W, 370.00 W, 380.00 W, 24576 MiB, 20498 MiB
+1, 00000000:21:00.0, NVIDIA GeForce RTX 3090, 3, 3, 16, 16, 380.00 W, 370.00 W, 380.00 W, 24576 MiB, 22854 MiB
+2, 00000000:4D:00.0, NVIDIA GeForce RTX 3090, 4, 4, 8, 16, 380.00 W, 370.00 W, 380.00 W, 24576 MiB, 22634 MiB
+3, 00000000:4E:00.0, NVIDIA GeForce RTX 3090, 4, 4, 8, 16, 380.00 W, 370.00 W, 380.00 W, 24576 MiB, 21622 MiB
+(idle cards drop the link generation: read gen.current again under load, e.g. during a bench)
+
+=== CUDA P2P from the driver's view
+        Peer Type                                      : N/A
+        Bus Id                                         : 00000000:01:00.0
+        Peer Type                                      : N/A
+        Bus Id                                         : 00000000:21:00.0
+        Peer Type                                      : N/A
+        Bus Id                                         : 00000000:4D:00.0
+        Peer Type                                      : N/A
+        Bus Id                                         : 00000000:4E:00.0
+
+=== CPU (SMT siblings: cpus.conf assumes CPU N and N+64 are one core)
+CPU(s):                                  128
+Modellname:                              AMD Ryzen Threadripper 3990X 64-Core Processor
+Thread(s) pro Kern:                      2
+NUMA-Knoten:                             1
+NUMA-Knoten0 CPU(s):                     0-127
+    128 avx2
+cpu0 siblings: 0,64
+cpu1 siblings: 1,65
+cpu31 siblings: 31,95
+cpu32 siblings: 32,96
+cpu63 siblings: 63,127
+cpu64 siblings: 0,64
+cpu95 siblings: 31,95
+cpu96 siblings: 32,96
+cpu127 siblings: 63,127
+
+=== RAM
+               gesamt       benutzt     frei      gemns.  Puffer/Cache verfügbar
+Speicher:        251         200          11          42         110          51
+Auslager:          7           4           3
+MemTotal:       263743416 kB
+MemAvailable:   53631704 kB
+Hugepagesize:       2048 kB
+
+=== cgroup of production (strata.service)
+MemoryCurrent=169673408512
+MemoryMax=240518168576
+ActiveState=active
+
+=== disk (SSD tier dirs, packs)
+Dateisystem    Größe Benutzt Verf. Verw% Eingehängt auf
+/dev/md1p1      2,7T    1,6T  1,1T   60% /media/raid0
+/dev/md1p1      2,7T    1,6T  1,1T   60% /media/raid0
+
+=== toolchain
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+cmake version 3.28.3

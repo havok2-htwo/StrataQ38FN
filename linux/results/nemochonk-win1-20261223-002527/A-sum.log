@@ -1,0 +1,24 @@
+[ncx] elastic KV ON (granule 2.0 MiB, ctx=262144, kv=bf16)
+[ncx] routing prior: Section 2 strp_prior_f32
+[ncx] Section 1 (4.95 GiB) read sequentially in 0.7s
+[ncx] ARCH NVIDIA GeForce RTX 3090: sm_86, 82 SMs, L2 6 MiB, VRAM 23.6 GiB (discrete) -> class Ampere, table: RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18 | w1 rows/warp 2, w2 passes 2, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default off, tmax 2048, experts int8 dp4a, int8 activations
+[ncx] PLAN: context 0.78 + trunk 4.33 + state 0.03 (kv_max 2.50 elastic) + scratch 1.26 + experts 16.78 (pool 5391) = 23.18 GiB of budget 23.55 GiB
+[ncx] trunk uploaded: 4.33 GiB in 2.3s
+[ncx] peer: partial sums on the way back for prefill (NCX_PEER_SUM=1), 60.0 -> 6.0 MiB per full chunk and layer
+[ncx] experts: PEER-POOL (host-staged), GPU1 21.95 GiB (7072 experts) + GPU0 POOL 17.09 GiB (5794 hot + 128 scratch, elastic VMM) + pinned RAM 20.26 GiB + pageable RAM 0.00 GiB
+[ncx] READY: trunk 4.33 GiB + experts 17.09 GiB (pool) + state 0.03 GiB; GPU used 23.22 GiB of 23.55 GiB (plan 23.18 GiB, delta 42 MiB); load 22.2s
+[kv] pos 4096: mapped 0.047 GiB of 2.50 GiB reserved; device used 23.26 GiB
+[ncx] grouped prefill experts active (INT8 mma fused)
+[bench] prefill 4096 tokens: 1.07s = 3820.1 tok/s
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 23.23 GiB
+[kv] pos 4096: mapped 0.047 GiB of 2.50 GiB reserved; device used 23.28 GiB
+[bench] prefill 4096 tokens: 0.88s = 4638.4 tok/s
+[kv] reset: unmapped 0.047 GiB (mapped now 0.000 GiB); device used 23.23 GiB
+[kv] elastic pool shrink: hot slots 5794 -> 5749 (freed 0.109 GiB VRAM for KV growth)
+[kv] pos 32768: mapped 0.312 GiB of 2.50 GiB reserved; device used 23.43 GiB
+[bench] prefill 32768 tokens: 7.10s = 4613.8 tok/s
+[kv] elastic pool restore: hot slots 5749 -> 5794 (pool mapped 17.09 GiB)
+[kv] reset: unmapped 0.312 GiB (mapped now 0.000 GiB); device used 23.23 GiB
+[kv] pos 33: mapped 0.047 GiB of 2.50 GiB reserved; device used 23.28 GiB
+[bench] decode 200 tokens: 1.84s = 108.98 tok/s (expert hit rate 0.986, fetched 0.46 GiB, SSD reads 0)
+{"prefill_tok_s":{"4096":3820.1,"4096":4638.4,"32768":4613.8},"decode_tok_s":108.98,"decode_tokens":200,"vram_used_gib":23.28,"ram_used_gib":21.83,"ssd_reads":false,"ssd_read_count":0,"expert_hit_rate":0.9855,"expert_mode":"pool","expert_bytes_fetched_decode_gib":0.457,"max_ctx":262144,"tmax":2048}

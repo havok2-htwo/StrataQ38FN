@@ -1,0 +1,57 @@
+[ncx] elastic KV ON (granule 2.0 MiB, ctx=262144, kv=bf16)
+[ncx] routing prior: Section 2 strp_prior_f32
+[ncx] Section 1 (4.95 GiB) read sequentially in 0.8s
+[ncx] ARCH NVIDIA GeForce RTX 3090: sm_86, 82 SMs, L2 6 MiB, VRAM 23.6 GiB (discrete) -> class Ampere, table: RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18 | w1 rows/warp 2, w2 passes 2, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default off, tmax 2048, experts int8 dp4a, int8 activations
+[ncx] PLAN: context 0.78 + trunk 4.33 + state 0.03 (kv_max 2.50 elastic) + scratch 1.26 + experts 16.78 (pool 5391) = 23.18 GiB of budget 23.55 GiB
+[ncx] trunk uploaded: 4.33 GiB in 2.6s
+[ncx] peer: partial sums on the way back for prefill (NCX_PEER_SUM=1), 60.0 -> 6.0 MiB per full chunk and layer
+[ncx] experts: PEER-POOL (host-staged), GPU1 21.95 GiB (7072 experts) + GPU0 POOL 17.10 GiB (5796 hot + 128 scratch, elastic VMM) + pinned RAM 20.26 GiB + pageable RAM 0.00 GiB
+[ncx] READY: trunk 4.33 GiB + experts 17.10 GiB (pool) + state 0.03 GiB; GPU used 23.22 GiB of 23.55 GiB (plan 23.18 GiB, delta 42 MiB); load 25.7s
+[kv] elastic pool shrink: hot slots 5796 -> 5756 (freed 0.098 GiB VRAM for KV growth)
+[kv] pos 32768: mapped 0.312 GiB of 2.50 GiB reserved; device used 23.43 GiB
+[ncx] grouped prefill experts active (INT8 mma fused)
+[bench] prefill 32768 tokens: 7.26s = 4515.8 tok/s
+[prof] prefill 32768 tokens (per token):
+[prof] g_pre             0.002 ms/token ( 1.1%)
+[prof] g_in              0.026 ms/token (11.7%)
+[prof] g_fast_pp         0.041 ms/token (18.4%)
+[prof] mixer_gdp         0.006 ms/token ( 2.6%)
+[prof] other             0.000 ms/token ( 0.0%)
+[prof] ffn_dense         0.006 ms/token ( 2.5%)
+[prof] pre               0.000 ms/token ( 0.0%)
+[prof] moe_router        0.006 ms/token ( 2.7%)
+[prof] x_prep            0.063 ms/token (28.5%)
+[prof] x_w1              0.014 ms/token ( 6.2%)
+[prof] x_w2              0.014 ms/token ( 6.4%)
+[prof] moe_experts       0.000 ms/token ( 0.0%)
+[prof] moe_norm_up       0.000 ms/token ( 0.0%)
+[prof] dsa_idx           0.011 ms/token ( 4.8%)
+[prof] dsa_mqa           0.011 ms/token ( 4.9%)
+[prof] mixer_dsa         0.003 ms/token ( 1.1%)
+[prof] ffn_moe_rest      0.020 ms/token ( 8.9%)
+[prof] lastnorm          0.000 ms/token ( 0.0%)
+[prof] total GPU-timed 0.221 ms/token
+[kv] elastic pool restore: hot slots 5756 -> 5796 (pool mapped 17.10 GiB)
+[kv] reset: unmapped 0.312 GiB (mapped now 0.000 GiB); device used 23.23 GiB
+[kv] pos 33: mapped 0.047 GiB of 2.50 GiB reserved; device used 23.28 GiB
+[prof] g_pre             0.145 ms/token ( 1.6%)
+[prof] g_in              2.590 ms/token (29.2%)
+[prof] g_fused           0.296 ms/token ( 3.3%)
+[prof] mixer_gdp         0.471 ms/token ( 5.3%)
+[prof] other             0.022 ms/token ( 0.2%)
+[prof] ffn_dense         0.447 ms/token ( 5.0%)
+[prof] pre               0.052 ms/token ( 0.6%)
+[prof] moe_router        0.539 ms/token ( 6.1%)
+[prof] x_prep            1.021 ms/token (11.5%)
+[prof] x_w1              0.334 ms/token ( 3.8%)
+[prof] x_w2              0.234 ms/token ( 2.6%)
+[prof] moe_experts       0.166 ms/token ( 1.9%)
+[prof] moe_norm_up       0.053 ms/token ( 0.6%)
+[prof] dsa_idx           0.343 ms/token ( 3.9%)
+[prof] dsa_mqa           0.081 ms/token ( 0.9%)
+[prof] mixer_dsa         0.231 ms/token ( 2.6%)
+[prof] ffn_moe_rest      1.836 ms/token (20.7%)
+[prof] lastnorm          0.006 ms/token ( 0.1%)
+[prof] total GPU-timed 8.866 ms/token
+[bench] decode 32 tokens: 0.32s = 100.57 tok/s (expert hit rate 0.969, fetched 0.12 GiB, SSD reads 0)
+{"prefill_tok_s":{"32768":4515.8},"decode_tok_s":100.57,"decode_tokens":32,"vram_used_gib":23.28,"ram_used_gib":21.83,"ssd_reads":false,"ssd_read_count":0,"expert_hit_rate":0.9685,"expert_mode":"pool","expert_bytes_fetched_decode_gib":0.124,"max_ctx":262144,"tmax":2048}
