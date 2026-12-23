@@ -26,3 +26,11 @@ Limit: a different resume point (cache hit or cold) can change low bits, as toda
 3. GPU window: row equality on the 3090s, slots against run-alone, stage timings, chunk 1024/2048, splits.
 4. Serve loop with slots (`ncx_serve_slots.inc`), prefill that gives way between blocks (30 % floor), cache across slots.
 5. Phase 2 and 3, each judged alone. Comparison value: Merlin (vLLM 0.35) on 4x RTX 3090 without P2P states 438.8 tok/s for 8 streams at 4K, 132.6 for one (220 W, its own bench card).
+
+## Idea for one fast chat: two layouts over one copy of the experts (owner's idea, 2026-12-23; nothing built or measured)
+Each card keeps its pipeline quarter in full and additionally 1/4 of every other card's layers, so the engine can switch per step between
+pipeline (many chats, reading) and all cards on the same layer (one chat). Taken literally: 7/16 of the model per card (1.75x in total, not 2x).
+In this model only the trunk needs the second layout: it is about 9 % of the bytes and about 5/6 of what one token reads (10 of 512 experts
+are read per MoE layer). Extra cost then about 0.8 GiB per card. Experts and attention KV stay on their home card.
+Deciding unknown: the time of one small all-gather between four cards through pinned host memory (no P2P), about 88 per token.
+Test first: a kernel-only latency test with 4 cards (6-12 KB per exchange, mailbox polled inside kernels as in ncx_peer.cu direct mode).
